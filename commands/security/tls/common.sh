@@ -179,8 +179,7 @@ tls_dns_provider_lego() {
     case "${1:-}" in
         cloudflare) printf 'cloudflare' ;;
         aliyun) printf 'alidns' ;;
-        tencent) printf 'tencentcloud' ;;
-        dnspod) printf 'dnspod' ;;
+        tencent | dnspod) printf 'tencentcloud' ;;
         huawei) printf 'huaweicloud' ;;
         *) return 2 ;;
     esac
@@ -190,8 +189,7 @@ tls_dns_provider_keys() {
     case "${1:-}" in
         cloudflare) printf '%s\n' CF_DNS_API_TOKEN ;;
         aliyun) printf '%s\n' ALICLOUD_ACCESS_KEY ALICLOUD_SECRET_KEY ;;
-        tencent) printf '%s\n' TENCENTCLOUD_SECRET_ID TENCENTCLOUD_SECRET_KEY ;;
-        dnspod) printf '%s\n' DNSPOD_API_KEY ;;
+        tencent | dnspod) printf '%s\n' TENCENTCLOUD_SECRET_ID TENCENTCLOUD_SECRET_KEY ;;
         huawei) printf '%s\n' HUAWEICLOUD_ACCESS_KEY_ID HUAWEICLOUD_SECRET_ACCESS_KEY ;;
         *) return 2 ;;
     esac
@@ -201,8 +199,7 @@ tls_dns_provider_optional_keys() {
     case "${1:-}" in
         cloudflare) printf '%s\n' CF_ZONE_API_TOKEN CF_API_EMAIL CF_API_KEY ;;
         aliyun) printf '%s\n' ALICLOUD_REGION_ID ;;
-        tencent) printf '%s\n' TENCENTCLOUD_REGION ;;
-        dnspod) printf '%s\n' DNSPOD_HTTP_TIMEOUT ;;
+        tencent | dnspod) printf '%s\n' TENCENTCLOUD_REGION TENCENTCLOUD_SESSION_TOKEN ;;
         huawei) printf '%s\n' HUAWEICLOUD_REGION ;;
         *) return 0 ;;
     esac
@@ -343,6 +340,11 @@ tls_domains_covered() {
 
 tls_validate_certificate_pair() {
     local certificate="$1" key="$2" cert_pub key_pub
+    # openssl x509 reads the first certificate and ignores a concatenated private key.
+    LC_ALL=C awk '/-----BEGIN .*PRIVATE KEY-----/ { exit 1 }' "$certificate" || {
+        vps_cmd_error "无法安全读取证书链或证书链含有私钥：$certificate"
+        return 10
+    }
     openssl x509 -in "$certificate" -noout >/dev/null 2>&1 || {
         vps_cmd_error "无法解析证书：$certificate"
         return 10

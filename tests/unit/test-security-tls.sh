@@ -10,6 +10,7 @@ readonly MOCK_BIN="${TEST_TMP}/mock-bin"
 readonly SYSTEM_ROOT="${TEST_TMP}/system-root"
 readonly FIXTURES="${TEST_TMP}/fixtures"
 readonly MOCK_LOG="${TEST_TMP}/mock.log"
+readonly TLS_TEST_STATE="${SYSTEM_ROOT}/var/lib/vpsctl/security/tls"
 REAL_OPENSSL="$(command -v openssl)"
 REAL_RM="$(command -v rm)"
 REAL_CP="$(command -v cp)"
@@ -30,6 +31,7 @@ assert_status() {
     TLS_TEST_OUTPUT="$output"
 }
 assert_file() { [[ -f "$1" && ! -L "$1" ]] || fail "$2: missing regular file $1"; }
+assert_no_lego() { ! grep -q '^lego ' "$MOCK_LOG" || fail "$1"; }
 
 make_mock() {
     local name="$1"
@@ -178,24 +180,63 @@ make_mock flock 'exit 0'
 make_mock nft '[[ "$*" == "-j list tables" ]] || exit 99; printf "{\"nftables\":[]}\n"'
 
 make_mock lego '
-path=""
-domain=""
-cmd=""
+set -eu
+mock_error() { printf "mock lego v5: %s\n" "$1" >&2; exit 1; }
+printf "lego" >>"$MOCK_LOG"
+printf " %s" "$@" >>"$MOCK_LOG"
+printf "\n" >>"$MOCK_LOG"
+[[ "${1:-}" == run ]] || mock_error "expected run before its options"
+shift
+declare -A options=()
 while (($# > 0)); do
     case "$1" in
-        --path) path="$2"; shift 2 ;;
-        --domains) domain="$2"; shift 2 ;;
-        run|renew) cmd="$1"; shift ;;
-        *) shift ;;
+        --accept-tos|--http|--renew-force) options["$1"]=1; shift ;;
+        --cert.name|--dns|--domains|--email|--http.address|--path|--renew-days|--server)
+            [[ -n "${2:-}" && "$2" != --* ]] || mock_error "missing value for $1"
+            options["$1"]="$2"
+            shift 2
+            ;;
+        *) mock_error "unexpected argument $1" ;;
     esac
 done
-[[ -n "$path" && -n "$domain" && -n "${MOCK_LEGO_CERT:-}" && -n "${MOCK_LEGO_KEY:-}" ]] || exit 1
-base="${domain//\*/_}"
+id="${options[--cert.name]:-}"
+path="${options[--path]:-}"
+provider="${options[--dns]:-}"
+[[ "$id" =~ ^crt-[0-9a-f]{16}$ ]] || mock_error "expected a vpsctl certificate ID"
+[[ -n "$path" && -n "${options[--domains]:-}" && -n "${options[--email]:-}" &&
+    -n "${options[--server]:-}" && -n "${options[--accept-tos]:-}" ]] || mock_error "missing required options"
+[[ "${options[--renew-days]:-30}" == 30 ]] || mock_error "expected a 30-day renewal window"
+if [[ -n "${options[--http]:-}" ]]; then
+    [[ "${options[--http.address]:-}" == :80 && -z "$provider" ]] || mock_error "invalid HTTP-01 options"
+else
+    [[ -z "${options[--http.address]:-}" ]] || mock_error "unexpected HTTP address"
+    case "$provider" in
+        cloudflare) [[ -n "${CF_DNS_API_TOKEN:-}" ]] || mock_error "missing Cloudflare token" ;;
+        tencentcloud)
+            [[ -n "${MOCK_LEGO_DNS_ID:-}" && -n "${MOCK_LEGO_DNS_KEY:-}" &&
+                "${TENCENTCLOUD_SECRET_ID:-}" == "$MOCK_LEGO_DNS_ID" &&
+                "${TENCENTCLOUD_SECRET_KEY:-}" == "$MOCK_LEGO_DNS_KEY" ]] || mock_error "unexpected Tencent Cloud credentials"
+            ;;
+        alidns|huaweicloud) ;;
+        *) mock_error "unexpected DNS provider" ;;
+    esac
+fi
+[[ -f "${MOCK_LEGO_CERT:-}" && -f "${MOCK_LEGO_KEY:-}" ]] || mock_error "missing certificate fixtures"
 mkdir -p -- "${path}/certificates"
-cp -- "$MOCK_LEGO_CERT" "${path}/certificates/${base}.pem"
-cp -- "$MOCK_LEGO_CERT" "${path}/certificates/${base}.crt"
-cp -- "$MOCK_LEGO_KEY" "${path}/certificates/${base}.key"
-exit 0'
+base="${path}/certificates/${id}"
+for suffix in crt key; do
+    source_path="$MOCK_LEGO_CERT"
+    [[ "$suffix" != key ]] || source_path="$MOCK_LEGO_KEY"
+    if [[ "${MOCK_LEGO_SYMLINK:-}" == "$suffix" ]]; then
+        ln -sfn -- "$source_path" "${base}.${suffix}"
+    else
+        cp --remove-destination -- "$source_path" "${base}.${suffix}"
+    fi
+done
+# Only inject .pem when exercising a pre-existing combined file.
+if [[ -n "${MOCK_LEGO_LEGACY_PEM:-}" ]]; then
+    cp -- "$MOCK_LEGO_LEGACY_PEM" "${base}.pem"
+fi'
 
 export PATH="${MOCK_BIN}:/usr/bin:/bin"
 export VPSCTL_TESTING=1 VPSCTL_SYSTEM_ROOT="$SYSTEM_ROOT"
@@ -231,9 +272,9 @@ run_tls_renew_one() (
 
 tls_test_record_state() {
     local id="$1" path
-    for path in "${SYSTEM_ROOT}/var/lib/vpsctl/security/tls/live/${id}/fullchain.pem" \
-        "${SYSTEM_ROOT}/var/lib/vpsctl/security/tls/live/${id}/privkey.pem" \
-        "${SYSTEM_ROOT}/var/lib/vpsctl/security/tls/certs/${id}/metadata"; do
+    for path in "${TLS_TEST_STATE}/live/${id}/fullchain.pem" \
+        "${TLS_TEST_STATE}/live/${id}/privkey.pem" \
+        "${TLS_TEST_STATE}/certs/${id}/metadata"; do
         if [[ -f "$path" && ! -L "$path" ]]; then
             sha256sum -- "$path"
             stat -c '%a:%u:%g:%Y' -- "$path"
@@ -244,6 +285,13 @@ tls_test_record_state() {
     done
 }
 
+tls_test_material_tree() {
+    local directory
+    for directory in "${TLS_TEST_STATE}/live" "${TLS_TEST_STATE}/certs" "${SYSTEM_ROOT}/var/lib/vpsctl/backups/security/tls"; do
+        [[ ! -d "$directory" ]] || find "$directory" -mindepth 1 -printf '%y %m %p\n' -type f -exec sha256sum -- {} +
+    done | sort
+}
+
 reset_system() {
     rm -rf -- "$SYSTEM_ROOT"
     mkdir -p -- "$SYSTEM_ROOT/run" "$SYSTEM_ROOT/usr/local/libexec/vpsctl" "$FIXTURES"
@@ -251,8 +299,8 @@ reset_system() {
 }
 
 make_cert() {
-    local name="$1" days="${2:-2}"
-    local dir="${FIXTURES}/${name}"
+    local name="$1" days="${2:-2}" fixture="${3:-$1}"
+    local dir="${FIXTURES}/${fixture}"
     mkdir -p -- "$dir"
     openssl req -x509 -newkey rsa:2048 -nodes -days "$days" -subj "/CN=${name}" \
         -addext "subjectAltName=DNS:${name}" \
@@ -452,26 +500,40 @@ test_commit_first_write_failures() {
 }
 
 test_commit_renew_failures() {
-    local output id before next_id live
+    local output id before next_id next_account before_next_account live fixture index
     local -a ids=()
     reset_system
-    make_cert commit-renew.example 40
     plant_lego
-    export MOCK_LEGO_CERT="${FIXTURES}/commit-renew.example/cert.pem"
-    export MOCK_LEGO_KEY="${FIXTURES}/commit-renew.example/key.pem"
-    for _ in 1 2; do
+    for index in 0 1; do
+        fixture="commit-renew-${index}"
+        make_cert commit-renew.example 40 "$fixture"
+        export MOCK_LEGO_CERT="${FIXTURES}/${fixture}/cert.pem"
+        export MOCK_LEGO_KEY="${FIXTURES}/${fixture}/key.pem"
         output="$(run_tls issue --domain commit-renew.example --challenge http-01 --email ops@example.com)"
         ids+=("$(imported_id "$output")")
+    done
+    [[ "${ids[0]}" != "${ids[1]}" ]] || fail "same domain was assigned the same record ID"
+    for index in 0 1; do
+        fixture="${FIXTURES}/commit-renew-${index}/cert.pem"
+        cmp -s -- "$fixture" "${TLS_TEST_STATE}/account/certificates/${ids[index]}.crt" \
+            || fail "same-domain issue overwrote the account certificate for ${ids[index]}"
+        cmp -s -- "$fixture" "${TLS_TEST_STATE}/live/${ids[index]}/fullchain.pem" \
+            || fail "same-domain issue installed the wrong certificate for ${ids[index]}"
     done
     mapfile -t ids < <(printf '%s\n' "${ids[@]}" | sort)
     id="${ids[0]}" next_id="${ids[1]}"
     before="$(tls_test_record_state "$id")"
-    make_cert commit-renew.example 40
+    next_account="${TLS_TEST_STATE}/account/certificates/${next_id}.crt"
+    before_next_account="$(sha256sum -- "$next_account")"
+    make_cert commit-renew.example 40 commit-renew-new
+    export MOCK_LEGO_CERT="${FIXTURES}/commit-renew-new/cert.pem"
+    export MOCK_LEGO_KEY="${FIXTURES}/commit-renew-new/key.pem"
     printf '%s\n' "${SYSTEM_ROOT}/var/lib/vpsctl/security/tls/certs/${id}/metadata" >"${SYSTEM_ROOT}/run/tls-write-fail"
     assert_status 20 "renew caller preserves original write failure" run_tls_renew_one "$id"
     [[ "$(tls_test_record_state "$id")" == "$before" ]] || fail "renew caller did not restore record"
     assert_status 30 "renew command preserves failure aggregation" run_tls renew --id "$id" --force
     [[ "$(tls_test_record_state "$id")" == "$before" ]] || fail "renew command did not restore record"
+    [[ "$(sha256sum -- "$next_account")" == "$before_next_account" ]] || fail "renew changed another record with the same domain"
     assert_status 30 "renew-all aggregates failure and continues" run_tls renew --all --force
     [[ "$(tls_test_record_state "$id")" == "$before" ]] || fail "renew-all did not restore failed record"
     assert_contains "$TLS_TEST_OUTPUT" "已续期证书 $next_id" "renew-all continues after failed commit"
@@ -542,6 +604,11 @@ test_status_days_cache() {
 }
 
 test_validation_failures() {
+    local output id before
+    local leaf="${FIXTURES}/a.example/cert.pem" leaf_key="${FIXTURES}/a.example/key.pem"
+    local other="${FIXTURES}/b.example/cert.pem" other_key="${FIXTURES}/b.example/key.pem"
+    local chain="${FIXTURES}/chain.pem" mixed="${FIXTURES}/mixed.pem"
+    local -a archived=()
     reset_system
     make_expired_cert
     assert_status 10 "expired cert rejected" run_tls import --name expired \
@@ -551,13 +618,32 @@ test_validation_failures() {
     make_cert a.example
     make_cert b.example
     assert_status 10 "mismatched key rejected" run_tls import --name mismatch \
-        --cert-file "${FIXTURES}/a.example/cert.pem" \
-        --key-file "${FIXTURES}/b.example/key.pem"
+        --cert-file "$leaf" --key-file "$other_key"
 
     openssl genrsa -aes128 -passout pass:secret -out "${FIXTURES}/enc.key" 2048 >/dev/null 2>&1 \
         || fail "encrypted key fixture"
     assert_status 10 "encrypted key rejected" run_tls import --name enc \
-        --cert-file "${FIXTURES}/a.example/cert.pem" --key-file "${FIXTURES}/enc.key"
+        --cert-file "$leaf" --key-file "${FIXTURES}/enc.key"
+
+    cat -- "$leaf" "$other" >"$chain"
+    output="$(run_tls import --name chain --cert-file "$chain" --key-file "$leaf_key")"
+    id="$(imported_id "$output")"
+    archived=("${TLS_TEST_STATE}/certs/${id}/archive/"*/fullchain.pem)
+    [[ "${#archived[@]}" == 1 ]] || fail "import created multiple archive chains"
+    cmp -s -- "$chain" "${TLS_TEST_STATE}/live/${id}/fullchain.pem" || fail "live fullchain lost PEM blocks"
+    cmp -s -- "$chain" "${archived[0]}" || fail "archived fullchain lost PEM blocks"
+
+    cat -- "$other" "$other_key" >"$mixed"
+    before="$(tls_test_material_tree)"
+    : >"$MOCK_LOG"
+    assert_status 10 "import rejects a private key in the certificate file" run_tls import --name mixed \
+        --cert-file "$mixed" --key-file "$other_key"
+    assert_status 10 "replace rejects a private key in the certificate file" run_tls replace --id "$id" \
+        --cert-file "$mixed" --key-file "$other_key"
+    assert_status 10 "replace rejects a private key in the chain file" run_tls replace --id "$id" \
+        --cert-file "$other" --key-file "$other_key" --chain-file "$mixed"
+    [[ "$(tls_test_material_tree)" == "$before" ]] || fail "rejected certificate material changed live, archive, or backup files"
+    assert_not_contains "$(<"$MOCK_LOG")" 'tls-write ' "rejected certificate material prevented record writes"
 }
 
 test_dry_run_does_not_write() {
@@ -588,25 +674,58 @@ test_drift_rejects_writes() {
 }
 
 test_issue_renew_and_timer() {
-    local output id
+    local output id live_cert live_key before calls
+    local legacy="${FIXTURES}/acme-legacy.pem" proxy_unit=vpsctl-proxy-sing-box.service
     reset_system
-    make_cert acme.example 40
+    make_cert acme.example
+    make_cert acme.example 40 acme-renewed
     plant_lego
     export MOCK_LEGO_CERT="${FIXTURES}/acme.example/cert.pem"
     export MOCK_LEGO_KEY="${FIXTURES}/acme.example/key.pem"
-    output="$(run_tls issue --domain acme.example --challenge http-01 \
-        --email ops@example.com --reload none)"
+    cat -- "$MOCK_LEGO_CERT" "$MOCK_LEGO_KEY" >"$legacy"
+    mkdir -p -- "${SYSTEM_ROOT}/run/mock-systemd"
+    : >"${SYSTEM_ROOT}/run/mock-systemd/${proxy_unit}"
+    output="$(MOCK_LEGO_LEGACY_PEM="$legacy" run_tls issue --domain acme.example --challenge http-01 \
+        --email ops@example.com --reload proxy)"
     id="$(imported_id "$output")"
     [[ -n "$id" ]] || fail "issue did not print id"
-    assert_file "${SYSTEM_ROOT}/var/lib/vpsctl/security/tls/live/${id}/fullchain.pem" "issued live cert"
+    live_cert="${TLS_TEST_STATE}/live/${id}/fullchain.pem"
+    live_key="${TLS_TEST_STATE}/live/${id}/privkey.pem"
+    assert_file "$live_cert" "issued live cert"
+    assert_file "$live_key" "issued live key"
+    cmp -s -- "$MOCK_LEGO_CERT" "$live_cert" || fail "issue used the legacy combined .pem file"
+    cmp -s -- "$MOCK_LEGO_KEY" "$live_key" || fail "issue did not install the separate .key file"
     assert_file "${SYSTEM_ROOT}/etc/systemd/system/vpsctl-tls-renew.timer" "timer unit written"
     assert_contains "$(<"${SYSTEM_ROOT}/etc/systemd/system/vpsctl-tls-renew.timer")" "Managed by vpsctl security tls" "timer marker"
     [[ -e "${SYSTEM_ROOT}/run/tls-timer-enabled" ]] || fail "issue did not enable timer"
 
+    cp -- "$legacy" "${TLS_TEST_STATE}/account/certificates/${id}.pem"
+    cat -- "${FIXTURES}/acme-renewed/cert.pem" "$MOCK_LEGO_CERT" >"${FIXTURES}/acme-renewed/fullchain.pem"
+    export MOCK_LEGO_CERT="${FIXTURES}/acme-renewed/fullchain.pem"
+    export MOCK_LEGO_KEY="${FIXTURES}/acme-renewed/key.pem"
+    : >"$MOCK_LOG"
+    run_tls renew --id "$id"
+    calls="$(<"$MOCK_LOG")"
+    assert_contains "$calls" '--renew-days 30' "ordinary renewal passed the 30-day window"
+    assert_not_contains "$calls" '--renew-force' "ordinary renewal left force off"
+    assert_contains "$calls" "systemctl try-reload-or-restart $proxy_unit" "changed renewal reloaded proxy"
+    cmp -s -- "$MOCK_LEGO_CERT" "$live_cert" || fail "renew did not install the new .crt in the presence of a legacy .pem"
+    cmp -s -- "$MOCK_LEGO_KEY" "$live_key" || fail "renew did not install the new .key"
+
+    : >"$MOCK_LOG"
     output="$(run_tls renew --id "$id" 2>&1)"
     assert_contains "$output" "跳过续期" "fresh cert skipped"
+    assert_no_lego "fresh certificate invoked lego"
 
+    before="$(tls_test_material_tree)"
+    : >"$MOCK_LOG"
     run_tls renew --id "$id" --force
+    calls="$(<"$MOCK_LOG")"
+    assert_contains "$calls" '--renew-force' "forced renewal called lego despite a fresh certificate"
+    assert_not_contains "$calls" 'tls-write ' "identical material required no record writes"
+    assert_not_contains "$calls" 'systemctl try-reload-or-restart' "identical material required no proxy reload"
+    assert_not_contains "$calls" 'systemctl restart' "identical material required no proxy restart"
+    [[ "$(tls_test_material_tree)" == "$before" ]] || fail "identical material changed live, archive, or backup files"
     output="$(run_tls show --json --id "$id")"
     assert_contains "$output" '"source":"acme"' "forced renew keeps acme source"
 
@@ -618,6 +737,37 @@ test_issue_renew_and_timer() {
     [[ ! -e "${SYSTEM_ROOT}/run/tls-timer-enabled" ]] || fail "timer disable left enabled"
     run_tls timer enable
     [[ -e "${SYSTEM_ROOT}/run/tls-timer-enabled" ]] || fail "timer enable failed"
+    unset MOCK_LEGO_CERT MOCK_LEGO_KEY
+}
+
+test_lego_output_validation() {
+    local output id before bad_output cert link issue_status
+    local mixed="${FIXTURES}/acme-mixed.pem"
+    local -a issue_args=(issue --domain acme-invalid.example --challenge http-01 --email ops@example.com)
+    reset_system
+    make_cert acme-invalid.example 40
+    plant_lego
+    export MOCK_LEGO_CERT="${FIXTURES}/acme-invalid.example/cert.pem"
+    export MOCK_LEGO_KEY="${FIXTURES}/acme-invalid.example/key.pem"
+    cat -- "$MOCK_LEGO_CERT" "$MOCK_LEGO_KEY" >"$mixed"
+
+    output="$(run_tls "${issue_args[@]}")"
+    id="$(imported_id "$output")"
+    before="$(tls_test_material_tree)"
+    : >"$MOCK_LOG"
+    for bad_output in combined crt key; do
+        if [[ "$bad_output" == combined ]]; then
+            cert="$mixed" link="" issue_status=10
+        else
+            cert="$MOCK_LEGO_CERT" link="$bad_output" issue_status=20
+        fi
+        MOCK_LEGO_CERT="$cert" MOCK_LEGO_SYMLINK="$link" \
+            assert_status "$issue_status" "issue rejects invalid lego $bad_output output" run_tls "${issue_args[@]}"
+        MOCK_LEGO_CERT="$cert" MOCK_LEGO_SYMLINK="$link" \
+            assert_status 30 "renew rejects invalid lego $bad_output output" run_tls renew --id "$id" --force
+        [[ "$(tls_test_material_tree)" == "$before" ]] || fail "invalid lego $bad_output changed live, archive, or backup files"
+    done
+    assert_not_contains "$(<"$MOCK_LOG")" 'tls-write ' "invalid lego output prevented record writes"
     unset MOCK_LEGO_CERT MOCK_LEGO_KEY
 }
 
@@ -672,6 +822,51 @@ test_dns_credentials_and_secrets() {
     assert_not_contains "$output" "super-secret-token" "issue output leaked token"
     cred_mode="$(stat -c '%a' "${SYSTEM_ROOT}/var/lib/vpsctl/security/tls/credentials/${id}.env")"
     [[ "$cred_mode" == 600 ]] || fail "credential file mode is not 0600"
+    unset MOCK_LEGO_CERT MOCK_LEGO_KEY
+}
+
+test_dnspod_credentials_migration() {
+    local output id saved_cred
+    local legacy="${FIXTURES}/dnspod-legacy.env" current="${FIXTURES}/dnspod-current.env"
+    local old_key=fixture-legacy-token first_key=fixture-first-key next_key=fixture-updated-key
+    local -a issue_args=(issue --domain dnspod.example --challenge dns-01 --dns-provider dnspod --email ops@example.com)
+    reset_system
+    make_cert dnspod.example 40
+    plant_lego
+    export MOCK_LEGO_CERT="${FIXTURES}/dnspod.example/cert.pem"
+    export MOCK_LEGO_KEY="${FIXTURES}/dnspod.example/key.pem"
+    printf 'DNSPOD_API_KEY=%s\n' "$old_key" >"$legacy"
+    assert_status 10 "legacy DNSPod credentials cannot issue" run_tls "${issue_args[@]}" --dns-credential-file "$legacy"
+    assert_no_lego "legacy DNSPod issue reached lego"
+    assert_contains "$TLS_TEST_OUTPUT" 'DNSPOD_API_KEY' "legacy issue identifies the old key name"
+    assert_contains "$TLS_TEST_OUTPUT" 'TENCENTCLOUD_SECRET_ID' "legacy issue names the Tencent Cloud ID"
+    assert_contains "$TLS_TEST_OUTPUT" 'TENCENTCLOUD_SECRET_KEY' "legacy issue names the Tencent Cloud key"
+    assert_not_contains "$TLS_TEST_OUTPUT" "$old_key" "legacy issue diagnostic omitted the token value"
+
+    printf 'TENCENTCLOUD_SECRET_ID=fixture-first-id\nTENCENTCLOUD_SECRET_KEY=%s\n' "$first_key" >"$current"
+    output="$(MOCK_LEGO_DNS_ID=fixture-first-id MOCK_LEGO_DNS_KEY="$first_key" \
+        run_tls "${issue_args[@]}" --dns-credential-file "$current")"
+    id="$(imported_id "$output")"
+    assert_not_contains "$output" "$first_key" "DNSPod issue output omitted the key value"
+    assert_contains "$(<"$MOCK_LOG")" '--dns tencentcloud' "DNSPod uses lego Tencent Cloud provider"
+    saved_cred="${TLS_TEST_STATE}/credentials/${id}.env"
+    assert_file "$saved_cred" "DNSPod issue saved credentials"
+    cp -- "$legacy" "$saved_cred"
+    : >"$MOCK_LOG"
+    assert_status 30 "existing legacy DNSPod credentials cannot renew" run_tls renew --id "$id" --force
+    assert_no_lego "legacy DNSPod renew reached lego"
+    assert_contains "$TLS_TEST_OUTPUT" 'DNSPOD_API_KEY' "legacy renewal identifies the old key name"
+    assert_contains "$TLS_TEST_OUTPUT" "credentials --id $id" "legacy renewal explains how to update the record"
+    assert_not_contains "$TLS_TEST_OUTPUT" "$old_key" "legacy renewal diagnostic omitted the token value"
+
+    printf 'TENCENTCLOUD_SECRET_ID=fixture-next-id\nTENCENTCLOUD_SECRET_KEY=%s\n' "$next_key" >"$current"
+    assert_status 0 "credentials command updates existing DNSPod record" run_tls credentials --id "$id" --dns-credential-file "$current"
+    assert_not_contains "$(<"$saved_cred")" 'DNSPOD_API_KEY' "credentials update removes the legacy key"
+    [[ "$(stat -c '%a' -- "$saved_cred")" == 600 ]] || fail "updated credentials mode is not 0600"
+    MOCK_LEGO_DNS_ID=fixture-next-id MOCK_LEGO_DNS_KEY="$next_key" \
+        assert_status 0 "renew uses updated DNSPod credentials" run_tls renew --id "$id" --force
+    assert_contains "$(<"$MOCK_LOG")" '--dns tencentcloud' "DNSPod renew uses lego Tencent Cloud provider"
+    assert_not_contains "$TLS_TEST_OUTPUT" "$next_key" "updated credential value omitted from renew output"
     unset MOCK_LEGO_CERT MOCK_LEGO_KEY
 }
 
@@ -842,8 +1037,10 @@ test_validation_failures
 test_dry_run_does_not_write
 test_drift_rejects_writes
 test_issue_renew_and_timer
+test_lego_output_validation
 test_timer_disable_failures_and_idempotence
 test_dns_credentials_and_secrets
+test_dnspod_credentials_migration
 test_uninstall_keeps_backups
 test_uninstall_failures_and_order
 test_uninstall_no_systemd_and_managed_protection

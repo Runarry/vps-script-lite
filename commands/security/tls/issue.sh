@@ -213,6 +213,10 @@ tls_parse_credential_file() {
             vps_cmd_error "凭证键名无效"
             return 10
         }
+        if [[ ( "$provider" == dnspod || "$provider" == tencent ) && "$key" == DNSPOD_* ]]; then
+            vps_cmd_error "旧 DNSPod 凭证（$key）需更换为腾讯云 TENCENTCLOUD_SECRET_ID 和 TENCENTCLOUD_SECRET_KEY"
+            return 10
+        fi
         [[ -n "${allow[$key]:-}" ]] || {
             vps_cmd_error "凭证包含未允许的键：$key"
             return 10
@@ -269,10 +273,30 @@ tls_run_lego() {
     )
 }
 
-tls_lego_basename() {
-    local domain="$1"
-    domain="${domain//\*/_}"
-    printf '%s\n' "$domain"
+tls_lego_run_args() {
+    local -n args="$1"
+    local id="$2" email="$3" server="$4" challenge="$5" provider="$6" domain
+    shift 6
+    args=(run --accept-tos --email "$email" --server "$server" --path "$TLS_ACCOUNT_DIR" --cert.name "$id")
+    for domain in "$@"; do
+        args+=(--domains "$domain")
+    done
+    if [[ "$challenge" == http-01 ]]; then
+        args+=(--http --http.address ":${TLS_HTTP_PORT}")
+    else
+        provider="$(tls_dns_provider_lego "$provider")" || return 2
+        args+=(--dns "$provider")
+    fi
+}
+
+tls_lego_material_base() {
+    local directory="${TLS_ACCOUNT_DIR}/certificates" base="${TLS_ACCOUNT_DIR}/certificates/$1"
+    vps_cmd_require_no_symlink_components "$directory" || return $?
+    [[ -f "$base.crt" && ! -L "$base.crt" && -f "$base.key" && ! -L "$base.key" ]] || {
+        vps_cmd_error "lego 未写出预期的普通证书和私钥文件：$1"
+        return 20
+    }
+    printf '%s\n' "$base"
 }
 
 tls_lego_server() {
@@ -292,7 +316,7 @@ tls_lego_server() {
 
 tls_issue() {
     local challenge="" ca=letsencrypt email="" dns_provider="" cred_file="" staging=0 reload=none
-    local id temp_dir status=0 server cred="" lego_path base crt key domains_text
+    local id domain server cred="" base domains_text
     local -a domains=() lego_args=()
     while (($#)); do
         case "$1" in
@@ -349,41 +373,20 @@ tls_issue() {
         tls_install_credentials "$id" "$dns_provider" "$cred_file" || return $?
         cred="${TLS_CRED_DIR}/${id}.env"
     fi
-    lego_path="$TLS_ACCOUNT_DIR"
-    lego_args=(--accept-tos --email "$email" --server "$server" --path "$lego_path" --pem)
-    for domain in "${domains[@]}"; do
-        lego_args+=(--domains "$domain")
-    done
-    if [[ "$challenge" == http-01 ]]; then
-        lego_args+=(--http --http.port ":${TLS_HTTP_PORT}")
-    else
-        lego_args+=(--dns "$(tls_dns_provider_lego "$dns_provider")")
-    fi
-    lego_args+=(run)
+    tls_lego_run_args lego_args "$id" "$email" "$server" "$challenge" "$dns_provider" "${domains[@]}" || return $?
     if [[ "${VPSCTL_DRY_RUN:-0}" == 1 ]]; then
         vps_cmd_info "演练：为 ${domains[*]} 申请 $ca 证书（$challenge）"
         tls_run_challenge "$challenge" "$cred" "${lego_args[@]}"
-        return 0
+        return $?
     fi
     tls_run_challenge "$challenge" "$cred" "${lego_args[@]}" || {
         vps_cmd_error "lego 申请证书失败"
         [[ -n "$cred" ]] && rm -f -- "$cred"
         return 20
     }
-    base="$(tls_lego_basename "${domains[0]}")"
-    crt="${lego_path}/certificates/${base}.pem"
-    [[ -f "$crt" ]] || crt="${lego_path}/certificates/${base}.crt"
-    key="${lego_path}/certificates/${base}.key"
-    [[ -f "$crt" && -f "$key" && ! -L "$crt" && ! -L "$key" ]] || {
-        vps_cmd_error "lego 未写出预期的证书文件"
-        return 20
-    }
-    tls_commit_material "$id" "${domains[0]}" acme "$crt" "$key" \
+    base="$(tls_lego_material_base "$id")" || return $?
+    tls_commit_material "$id" "${domains[0]}" acme "$base.crt" "$base.key" \
         "$ca" "$challenge" "$dns_provider" "$email" "$reload" "$staging" "${domains[@]}" || return $?
-    if [[ "${VPSCTL_DRY_RUN:-0}" == 1 ]]; then
-        vps_cmd_info "演练：申请证书 ${domains[0]}"
-        return 0
-    fi
     vps_cmd_success "已申请证书 $id（${domains[0]}）"
     tls_timer_enable_quiet || vps_cmd_warning "证书已签发，但未能启用续期 timer"
     tls_maybe_reload "$reload" || return $?
@@ -391,8 +394,8 @@ tls_issue() {
 }
 
 tls_renew_one() {
-    local id="$1" force="${2:-0}" days cred="" server lego_args=() base crt key renew_days="$TLS_RENEW_DAYS"
-    local -a domains=()
+    local id="$1" force="${2:-0}" days cred="" server base live_key
+    local -a domains=() lego_args=()
     tls_require_record "$id" || return $?
     [[ "$TLS_CERT_SOURCE" == acme ]] || {
         vps_cmd_info "跳过导入证书 $id"
@@ -415,44 +418,45 @@ tls_renew_one() {
         return 10
     }
     server="$(tls_lego_server "${TLS_CERT_CA:-letsencrypt}" "${TLS_CERT_STAGING:-0}")" || return 10
-    lego_args=(--accept-tos --email "$TLS_CERT_EMAIL" --server "$server" --path "$TLS_ACCOUNT_DIR" --pem)
-    for domain in "${domains[@]}"; do
-        lego_args+=(--domains "$domain")
-    done
+    tls_lego_run_args lego_args "$id" "$TLS_CERT_EMAIL" "$server" "$TLS_CERT_CHALLENGE" "$TLS_CERT_DNS_PROVIDER" "${domains[@]}" || return $?
     if [[ "$TLS_CERT_CHALLENGE" == http-01 ]]; then
         if tls_http_port_busy "$TLS_HTTP_PORT"; then
             vps_cmd_error "TCP ${TLS_HTTP_PORT} 已被占用，无法续期 $id"
             return 3
         fi
-        lego_args+=(--http --http.port ":${TLS_HTTP_PORT}")
     else
         cred="${TLS_CRED_DIR}/${id}.env"
         [[ -f "$cred" && ! -L "$cred" ]] || {
             vps_cmd_error "证书 $id 缺少 DNS 凭证，请先运行 credentials"
             return 3
         }
-        lego_args+=(--dns "$(tls_dns_provider_lego "$TLS_CERT_DNS_PROVIDER")")
+        tls_parse_credential_file "$cred" "$TLS_CERT_DNS_PROVIDER" "" || {
+            vps_cmd_error "请用 credentials --id $id --dns-credential-file FILE 更新凭证"
+            return 10
+        }
     fi
-    [[ "$force" == 1 ]] && renew_days=10950
-    lego_args+=(renew --days "$renew_days")
+    if [[ "$force" == 1 ]]; then
+        lego_args+=(--renew-force)
+    else
+        lego_args+=(--renew-days "$TLS_RENEW_DAYS")
+    fi
     if [[ "${VPSCTL_DRY_RUN:-0}" == 1 ]]; then
         vps_cmd_info "演练：续期 $id"
         tls_run_challenge "$TLS_CERT_CHALLENGE" "$cred" "${lego_args[@]}"
-        return 0
+        return $?
     fi
     tls_run_challenge "$TLS_CERT_CHALLENGE" "$cred" "${lego_args[@]}" || {
         vps_cmd_error "lego 续期失败：$id"
         return 20
     }
-    base="$(tls_lego_basename "${domains[0]}")"
-    crt="${TLS_ACCOUNT_DIR}/certificates/${base}.pem"
-    [[ -f "$crt" ]] || crt="${TLS_ACCOUNT_DIR}/certificates/${base}.crt"
-    key="${TLS_ACCOUNT_DIR}/certificates/${base}.key"
-    [[ -f "$crt" && -f "$key" ]] || {
-        vps_cmd_error "续期后未找到 lego 证书文件：$id"
-        return 20
-    }
-    tls_commit_material "$id" "$TLS_CERT_NAME" acme "$crt" "$key" \
+    base="$(tls_lego_material_base "$id")" || return $?
+    live_key="$(tls_live_privkey "$id")"
+    if [[ -f "$live_key" && ! -L "$live_key" ]] && cmp -s -- "$base.crt" "$(tls_live_fullchain "$id")" && cmp -s -- "$base.key" "$live_key"; then
+        tls_validate_certificate_pair "$base.crt" "$base.key" || return $?
+        vps_cmd_info "证书 $id 的证书链和私钥均未变化，跳过部署"
+        return 0
+    fi
+    tls_commit_material "$id" "$TLS_CERT_NAME" acme "$base.crt" "$base.key" \
         "$TLS_CERT_CA" "$TLS_CERT_CHALLENGE" "$TLS_CERT_DNS_PROVIDER" "$TLS_CERT_EMAIL" \
         "$TLS_CERT_RELOAD" "$TLS_CERT_STAGING" "${domains[@]}" || return $?
     vps_cmd_success "已续期证书 $id"

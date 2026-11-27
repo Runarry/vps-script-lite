@@ -69,7 +69,7 @@ tls_usage() {
       [--chain-file FILE] [--reload none|proxy]
   tls.sh [global-options] delete --id ID --confirm-delete
   tls.sh [global-options] issue --domain DOMAIN [--domain DOMAIN ...]
-      --challenge http-01|dns-01 [--ca letsencrypt|zerossl] [--email EMAIL]
+      --challenge http-01|dns-01 [--ca letsencrypt|zerossl] --email EMAIL
       [--dns-provider cloudflare|aliyun|tencent|dnspod|huawei]
       [--dns-credential-file FILE] [--staging] [--reload none|proxy]
   tls.sh [global-options] renew [--id ID | --all] [--force]
@@ -85,6 +85,8 @@ tls_usage() {
 
 导入、查看不依赖 systemd。续期 timer 仅支持 systemd。ACME 使用钉死版本的
 lego（x86_64/aarch64）。私钥不会写入 stdout、日志或 JSON。
+dnspod 是 tencent 的别名，凭证文件使用 TENCENTCLOUD_SECRET_ID 和 TENCENTCLOUD_SECRET_KEY。
+ZeroSSL 首次注册时，lego 可用 --email 自动获取 EAB 凭据。
 普通卸载只移除续期 timer，可交互确认或使用全局 --yes，也兼容原确认令牌。
 彻底清除库存仍须同时提供 --confirm-uninstall 令牌、--purge 和 --confirm-purge；
 --yes 不能替代这些参数，备份始终保留。
@@ -189,7 +191,7 @@ tls_menu() {
                 provider=""
                 cred=""
                 if [[ "$action" == dns-01 ]]; then
-                    provider="$(vps_cmd_prompt_select "DNS 提供商" cloudflare cloudflare "Cloudflare" aliyun "阿里云" tencent "腾讯云" dnspod "DNSPod" huawei "华为云")" || continue
+                    provider="$(vps_cmd_prompt_select "DNS 提供商" cloudflare cloudflare "Cloudflare" aliyun "阿里云" tencent "腾讯云 DNSPod" huawei "华为云")" || continue
                     cred="$(vps_cmd_prompt_value "DNS 凭证文件绝对路径" '')" || continue
                 fi
                 email="$(vps_cmd_prompt_value "ACME 账户邮箱" '')" || continue
