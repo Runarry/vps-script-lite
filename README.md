@@ -36,7 +36,6 @@
 - [TCPing 测试站点](docs/tcping-management.md)：按需管理独立的 TCP 探测监听服务及其端口。
 - [iperf3 测速服务端](docs/iperf3-management.md)：安装、更新、启停及卸载 TCP/UDP 测速服务，联动原生 nftables。
 - [访问管理](docs/access-management.md)：用户、密码、公钥与 SSH 双端口验证事务、防火墙协同和恢复。
-- [Fail2ban 管理](docs/fail2ban-management.md)：OpenSSH jail 的安装、均衡递增策略、白名单、验证和恢复。
 - [TLS 证书管理](docs/tls-management.md)：域名证书导入、ACME 申请与自动续期。
 - [服务器测试](docs/server-testing.md)：NodeQuality 与 TcpQuality 的上游来源、负载、报告上传、清理和退出码边界。
 - [优化评审与验收记录](docs/optimization-review-2026-09-30.md#当前处理状态)：已完成范围、剩余候选及各轮验证证据。
@@ -72,7 +71,6 @@ apk add --no-cache bash curl ca-certificates
 | `network nftables` | 写操作要求内核提供 nftables，开机恢复支持 systemd/OpenRC；具体平台验证范围以当前验收记录为准 |
 | `network tune` | Python 3 可用时提供只读查询和估算。实际调优要求 Linux/systemd 和相应内核能力 |
 | `security access` | OpenRC 支持密钥添加/生成、自动启用公钥认证、root/密码登录策略及对应备份恢复；账户管理和 SSH 端口事务仍限 systemd，实际验收见[访问管理](docs/access-management.md) |
-| `security fail2ban` | 帮助与 `status [--json]` 可在无 systemd 的 Linux 上查询；安装和服务编排不支持 `apk`/OpenRC，仍要求文档列出的包管理器与 Fail2ban 0.11+ |
 | `security tls` | 导入与查看支持 Alpine；续期 timer 需要 systemd；ACME 的 lego 二进制仅 `x86_64`/`aarch64` |
 | `system kernel` | `status` 可只读查询当前运行内核；内核包及 GRUB 变更不支持 Alpine，仅支持 Debian/Ubuntu amd64 上的 APT/dpkg；自动切换限可识别的标准 GRUB 2 |
 | `system reinstall` | Linux 上提供快捷菜单、上游参数透传、状态、取消和卸载；重装目标与安装依赖由运行时下载的官方 reinstall 决定 |
@@ -174,7 +172,7 @@ vpsctl --yes self update --offline-dir /root/vpsctl-offline
 
 同版本导入可将在线安装补全为离线安装，但包内 manifest 必须与已安装版本完全一致；跨版本导入从本地更新全部项目 bundle。成功后资源保存在 `/usr/local/lib/vpsctl/releases/<version>/.offline/`，原归档与解压目录可以删除。清理或卸载功能包缓存后，再次调用会从这里恢复；本地资源缺失或校验失败会报错，不回退联网下载。未指定 `--offline-dir` 的 `self update` 仍按原有在线流程执行。
 
-包内包含全部项目脚本，以及网络设置、nftables、SSH、Fail2ban、Xray/sing-box、TCPing/iperf3、lego/TLS、Swap 和清理所需的上游资产与系统依赖。Xray、sing-box、lego 使用构建开始时分别解析的最新稳定版，同次构建各架构版本一致；离线调用仅能使用包内版本，请求其他 tag 或预发布通道会报错。系统包取自对应发行版构建时的软件源，并包含完整依赖闭包。导入资源不会预装全部功能依赖；功能仍按需从本地 APT 仓库安装依赖，非交互调用继续使用全局 `--install-deps` 授权。
+包内包含全部项目脚本，以及网络设置、nftables、SSH、Xray/sing-box、TCPing/iperf3、lego/TLS、Swap 和清理所需的上游资产与系统依赖。Xray、sing-box、lego 使用构建开始时分别解析的最新稳定版，同次构建各架构版本一致；离线调用仅能使用包内版本，请求其他 tag 或预发布通道会报错。系统包取自对应发行版构建时的软件源，并包含完整依赖闭包。导入资源不会预装全部功能依赖；功能仍按需从本地 APT 仓库安装依赖，非交互调用继续使用全局 `--install-deps` 授权。
 
 离线包免去上述安装内容的外网下载，不改变服务本身的联网要求：ACME 申请与续期、DNS、NTP 和实际业务通信仍需可达的服务。备份、内核、重装和第三方综合测试虽包含本项目入口，其外部依赖未纳入完整离线范围。构建流程见[Release 资产与发布流程](docs/development-workflow.md#4-release-资产与发布流程)。
 
@@ -224,7 +222,6 @@ bash bin/vpsctl --yes system swap disable
 bash bin/vpsctl system clean status
 bash bin/vpsctl --yes --non-interactive system clean safe
 bash bin/vpsctl security access status
-bash bin/vpsctl security fail2ban status
 bash bin/vpsctl security tls status
 bash bin/vpsctl service proxy status
 bash bin/vpsctl service proxy profiles
@@ -276,7 +273,6 @@ bash bin/vpsctl --dry-run system clean safe
 bash bin/vpsctl --dry-run system clean bundles
 bash bin/vpsctl --dry-run system clean journal
 bash bin/vpsctl --dry-run security access ssh prepare --port 2222 --firewall manual
-bash bin/vpsctl --dry-run security fail2ban install
 bash bin/vpsctl --dry-run security tls import --name example --cert-file /path/cert.pem --key-file /path/key.pem
 bash bin/vpsctl --dry-run --install-deps service proxy install --core sing-box
 bash bin/vpsctl --dry-run --install-deps service proxy install --core all --release-channel prerelease
@@ -285,7 +281,7 @@ bash bin/vpsctl service proxy update --core xray --version vX.Y.Z
 
 在线模式下，代理内核安装和更新默认查询最新稳定版，也可用 `--release-channel prerelease` 选择最新预发布版，或用 `--version TAG` 精确选择稳定或预发布 Release；后两项互斥。`--core all` 可共享 release channel，但不能共享一个 `--version`，因为 Xray 与 sing-box 的 tag 空间不同。安装时选择的通道不会写入状态；以后不带版本选项执行 `update` 仍查询最新稳定版，但当目标低于当前版本时会在下载资产前成功跳过，不隐式降级。显式指定通道或 tag 允许回退，相同版本仍可重建配置。内核资产继续执行官方来源、唯一资产、SHA-256、解压目标、二进制版本和现有配置兼容性校验，更新完成后不会自动重启服务。
 
-在主管理菜单中选择 BBR、DNS、IP 地址族偏好、nftables、网络调优、内核管理、重装与 DD、Swap 管理、系统清理、访问管理、Fail2ban、TLS 证书、代理管理或两项服务器测试后，会直接进入对应功能入口，不再经过“命令详情”或输入 `r` 才运行的中间页；菜单选项执行的是真实动作，不提供演练、依赖授权、自动同意、非交互、静默或详细日志等执行型全局参数开关。系统内核菜单以官方标准内核为推荐安装项，并通过编号选择具体切换或卸载版本；代理内核的安装和更新会用编号选择最新稳定版（推荐）、最新预发布版或精确 Release tag。`--dry-run`、`--install-deps`、`--yes`、`--non-interactive`、`--quiet`、`--verbose` 只用于直接功能 CLI，并写在领域之前；重装与服务器测试明确拒绝 `--dry-run`，服务器测试也不承诺非交互自动化。子动作及选项见[网络设置](docs/network-settings.md)、[系统内核管理](docs/kernel-management.md)、[系统重装与 DD](docs/reinstall-management.md)、[Swap 管理](docs/swap-management.md)、[系统清理](docs/system-clean.md)、[访问管理](docs/access-management.md)、[Fail2ban 管理](docs/fail2ban-management.md)、[TLS 证书管理](docs/tls-management.md)、[代理管理](docs/proxy-management.md)和[服务器测试](docs/server-testing.md)。机器可读格式开关、`--force` 和 `--confirm-*` 确认标志同样只用于直接 CLI，菜单中的危险动作改用明确的交互提示和必要的强确认短语。
+在主管理菜单中选择 BBR、DNS、IP 地址族偏好、nftables、网络调优、内核管理、重装与 DD、Swap 管理、系统清理、访问管理、TLS 证书、代理管理或两项服务器测试后，会直接进入对应功能入口，不再经过“命令详情”或输入 `r` 才运行的中间页；菜单选项执行的是真实动作，不提供演练、依赖授权、自动同意、非交互、静默或详细日志等执行型全局参数开关。系统内核菜单以官方标准内核为推荐安装项，并通过编号选择具体切换或卸载版本；代理内核的安装和更新会用编号选择最新稳定版（推荐）、最新预发布版或精确 Release tag。`--dry-run`、`--install-deps`、`--yes`、`--non-interactive`、`--quiet`、`--verbose` 只用于直接功能 CLI，并写在领域之前；重装与服务器测试明确拒绝 `--dry-run`，服务器测试也不承诺非交互自动化。子动作及选项见[网络设置](docs/network-settings.md)、[系统内核管理](docs/kernel-management.md)、[系统重装与 DD](docs/reinstall-management.md)、[Swap 管理](docs/swap-management.md)、[系统清理](docs/system-clean.md)、[访问管理](docs/access-management.md)、[TLS 证书管理](docs/tls-management.md)、[代理管理](docs/proxy-management.md)和[服务器测试](docs/server-testing.md)。机器可读格式开关、`--force` 和 `--confirm-*` 确认标志同样只用于直接 CLI，菜单中的危险动作改用明确的交互提示和必要的强确认短语。
 
 依赖检查按用户当前选择的动作延迟执行：只有该动作实际缺少可安装工具时，真实执行的交互流程才询问是否安装，不会为其他菜单动作预装依赖；真实非交互安装仍必须显式提供 `--install-deps`；`--dry-run` 会直接展示缺失依赖和安装计划，无需该授权且不询问。该授权支持 `apt-get`、`dnf5`、`dnf`、`yum`、`apk`、`pacman` 和 `zypper`，实际安装需要 root，也不会绕过 Linux、init 系统、CPU 架构、内核能力或功能本体等平台门禁。它与 `--dry-run` 组合时只展示固定的软件包安装命令，不实际安装，部分动作会在依赖计划后安全停止并提示安装后重跑。上例中的 `--core` 是直接命令和非交互调用保留的高级消歧参数：只有一个符合条件的内核时通常可自动解析，存在多个候选时应显式指定。
 
@@ -295,13 +291,17 @@ bash bin/vpsctl service proxy update --core xray --version vX.Y.Z
 
 选择菜单 10 或运行 `bash po0-relay.sh tune --help` 可使用内置调优运行时。命令与 `vpsctl network tune` 共享同一套参数。见[网络调优](docs/network-tuning.md)。
 
+## IX 多网卡中转脚本
+
+多内网 IX 机器可单独复制 [ix-relay.sh](scripts/ix-relay.sh)，运行 `sudo bash ix-relay.sh`。每条 IPv4 TCP／UDP 线路独立选择入站网卡、出口网卡和出口源 IP，支持公网或内网落地。出口选择通过独立策略路由生效，保留系统默认路由；配置及服务与 PO0 分开。需要 Python 3.9 或更新版本、nftables、iproute2 和 systemd。使用示例、网关选择与恢复说明见 [IX 中转管理](docs/ix-relay.md)。
+
 ## 当前状态
 
 - 规范：已建立。
 - 目录骨架：已建立。
 - 当前版本：0.13.0。
 - 管理入口：提供环境检测、终端 UI、固定注册表和安全分发。
-- 功能命令：提供 `network bbr`、`network dns`、`network ip-policy`、`network nftables`、`network tune`、`system kernel`、`system reinstall`、`system swap`、`system clean`、`system backup`、`system backup-docker`、`system backup-repo`、`security access`、`security fail2ban`、`security tls`、`service proxy`、`service tcping`、`service iperf3`、`test nodequality` 和 `test tcpquality`；均处于 `experimental` 生命周期。
+- 功能命令：提供 `network bbr`、`network dns`、`network ip-policy`、`network nftables`、`network tune`、`system kernel`、`system reinstall`、`system swap`、`system clean`、`system backup`、`system backup-docker`、`system backup-repo`、`security access`、`security tls`、`service proxy`、`service tcping`、`service iperf3`、`test nodequality` 和 `test tcpquality`；均处于 `experimental` 生命周期。
 - nftables：以端口放行 / 禁止、IP 访问控制、服务联动、更多管理和启用/停用五项组织菜单，统一管理 IPv4/IPv6 规则及连接防护。只管理项目专属表，支持与独立 PO0 中转共存；旧 UFW/RFW 命令已移除，旧手工规则不自动导入。防护速率表示连接数或 UDP 包速率，不是带宽限速。接口和生命周期见 [nftables 管理](docs/nftables-management.md)。
 - 公共函数库：提供环境检测、命令注册、终端 UI 及网络和服务命令所需公共能力。
 - 验收说明：所有项目测试与验证统一通过 `ssh host-vps-scripts` 在专用真实环境中执行；不得在当前系统或 WSL 中测试。发布前仍须按对应功能文档完成真实环境验收。

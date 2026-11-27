@@ -26,7 +26,7 @@ declare -ga VPS_BUNDLE_IDS=(
     core shared-command shared-nftables shared-server-test shared-backup
     network-bbr network-dns network-ip-policy network-nftables network-tune
     system-kernel system-reinstall system-swap system-clean system-backup system-backup-docker system-backup-repo
-    security-access security-fail2ban security-tls
+    security-access security-tls
     service-proxy service-tcping service-iperf3 test-nodequality test-tcpquality
 )
 
@@ -50,7 +50,6 @@ vps_registry_bundle_files() {
         system-backup-docker) printf '%s\n' commands/system/backup-docker.sh commands/system/backup-docker/{actions.sh,engine.py} ;;
         system-backup-repo) printf '%s\n' commands/system/backup-repo.sh commands/system/backup-repo/cli.sh ;;
         security-access) printf '%s\n' commands/security/access.sh commands/security/access/{common,users,keys,firewall,sshd}.sh ;;
-        security-fail2ban) printf '%s\n' commands/security/fail2ban.sh ;;
         security-tls) printf '%s\n' commands/security/tls.sh commands/security/tls/{common,store,issue,timer,nftables}.sh ;;
         service-proxy) printf '%s\n' commands/service/proxy.sh commands/service/proxy/{common,core,address,dns,hysteria2,hysteria2-runtime,machine,nodes,protocols-xray,protocols-sing-box,relay,relay-uri,relay-forward,time,nftables}.sh ;;
         service-tcping) printf '%s\n' commands/service/tcping.sh commands/service/tcping/listener.py ;;
@@ -173,7 +172,7 @@ vps_registry_init() {
     vps_registry_register_domain \
         "security" \
         "安全与访问" \
-        "用户凭据、公钥、SSH 远程访问、TLS 证书与 Fail2ban 防护管理"
+        "用户凭据、公钥、SSH 远程访问与 TLS 证书管理"
 
     vps_registry_register_domain \
         "service" \
@@ -344,18 +343,6 @@ vps_registry_init() {
         "optional-root" \
         "supported" \
         "linux" \
-        "experimental"
-
-    vps_registry_register_command \
-        "security" \
-        "fail2ban" \
-        "Fail2ban 防护" \
-        "安装、配置和管理 OpenSSH 的 Fail2ban 防护" \
-        "commands/security/fail2ban.sh" \
-        "disruptive" \
-        "optional-root" \
-        "supported" \
-        "linux,init:systemd" \
         "experimental"
 
     vps_registry_register_command \

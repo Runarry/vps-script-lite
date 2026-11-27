@@ -817,18 +817,6 @@ vps_cmd_confirm_token() {
     [[ "$reply" == "$token" ]]
 }
 
-vps_cmd_parse_on_off() {
-    local value
-
-    value="$(vps_cmd_trim "${1:-}")"
-    value="${value,,}"
-    case "$value" in
-        on | yes | true | 1) printf 'on' ;;
-        off | no | false | 0) printf 'off' ;;
-        *) return 2 ;;
-    esac
-}
-
 vps_cmd_lock() {
     local feature="${1:-}"
     local lock_directory

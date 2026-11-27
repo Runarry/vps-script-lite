@@ -215,7 +215,7 @@ expected_bundles=(
     core shared-command shared-nftables shared-server-test shared-backup
     network-bbr network-dns network-ip-policy network-nftables network-tune
     system-kernel system-reinstall system-swap system-clean system-backup system-backup-docker system-backup-repo
-    security-access security-fail2ban security-tls
+    security-access security-tls
     service-proxy service-tcping service-iperf3 test-nodequality test-tcpquality
 )
 expected_assets=(vpsctl.sh vpsctl-manifest.tsv)

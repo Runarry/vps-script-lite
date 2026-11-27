@@ -131,8 +131,8 @@ apt/dpkg、tar/gzip、sha256sum 和 systemd 基础环境。Alpine 不适用。
 资源缺失或损坏会失败，不会回退联网下载；不带 --offline-dir 的
 self update 仍使用原有在线更新流程。
 
-包括：全部项目脚本，以及网络设置、nftables、SSH、Fail2ban、
-Xray/sing-box、TCPing/iperf3、lego/TLS、Swap 和清理的依赖资产。
+离线包提供全部项目脚本，以及网络设置、nftables、SSH、
+Xray/sing-box、TCPing/iperf3、lego/TLS、Swap 和清理所需的依赖资产。
 components.tsv 记录本次固定的上游实际版本、原始文件名、来源与摘要；
 离线调用只能使用包内版本。apt/packages.tsv 记录系统包来源与摘要。
 备份、内核、重装和第三方综合测试虽保留入口，其外部依赖未完整覆盖。

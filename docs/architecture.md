@@ -25,7 +25,6 @@ vps-script-lite/
 │   │   └── nftables/       # 原生 nftables 入口的私有模块
 │   ├── security/           # 加固、审计、证书和访问控制
 │   │   ├── access.sh       # 用户、凭据与 SSH 访问管理公开入口
-│   │   ├── fail2ban.sh     # OpenSSH Fail2ban 防护公开入口
 │   │   └── tls.sh          # 域名 TLS 证书管理公开入口
 │   ├── service/            # 系统服务安装、配置和生命周期管理
 │   │   ├── proxy.sh        # 代理管理公开入口

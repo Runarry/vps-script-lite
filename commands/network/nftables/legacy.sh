@@ -6,9 +6,7 @@ nft_cli_legacy_paths() {
     printf '%s\n' /etc/ufw /etc/default/ufw /var/lib/ufw \
         /var/lib/vpsctl/network/ufw /etc/vpsctl/rfw.conf \
         /etc/systemd/system/rfw.service /usr/local/bin/rfw \
-        /var/lib/vpsctl/network/rfw /etc/fail2ban/jail.d/99-vpsctl-sshd.local \
-        /var/lib/vpsctl/security/fail2ban/metadata /var/lib/vpsctl/security/fail2ban/config.sha256 \
-        /usr/local/libexec/vpsctl-proxy-runtime
+        /var/lib/vpsctl/network/rfw /usr/local/libexec/vpsctl-proxy-runtime
 }
 
 nft_cli_legacy_managed_rfw() {
@@ -86,53 +84,6 @@ nft_cli_legacy_restore_sysctls() {
         vps_cmd_run sysctl -q -w "$key=$value" || status=20
     done <"$directory/sysctls.tsv"
     return "$status"
-}
-
-nft_cli_legacy_check_fail2ban() {
-    local config digest expected actual
-    NFT_LEGACY_F2B=false NFT_LEGACY_F2B_ACTIVE=false
-    config="$(vps_cmd_system_path /etc/fail2ban/jail.d/99-vpsctl-sshd.local)" || return $?
-    [[ -f "$config" ]] || return 0
-    vps_cmd_require_no_symlink_components "$config" || return $?
-    grep -Fqx '# Managed by vpsctl security fail2ban.' "$config" || return 0
-    digest="$(vps_cmd_system_path /var/lib/vpsctl/security/fail2ban/config.sha256)" || return $?
-    vps_cmd_require_no_symlink_components "$digest" || return $?
-    [[ -f "$digest" ]] || {
-        vps_cmd_error '受管 Fail2ban 缺少配置校验信息'
-        return 10
-    }
-    expected="$(<"$digest")"
-    actual="$(sha256sum -- "$config")" || return 20
-    [[ "$expected" == "${actual%% *}" ]] || {
-        vps_cmd_error '受管 Fail2ban 配置已被外部修改，尚未切换旧防火墙'
-        return 10
-    }
-    NFT_LEGACY_F2B=true
-    if command -v fail2ban-client >/dev/null 2>&1 && fail2ban-client ping >/dev/null 2>&1; then NFT_LEGACY_F2B_ACTIVE=true; fi
-}
-
-nft_cli_legacy_migrate_fail2ban() {
-    local directory="$1" config metadata candidate digest
-    jq -e '.fail2ban.managed' "$directory/state.json" >/dev/null || return 0
-    config="$(vps_cmd_system_path /etc/fail2ban/jail.d/99-vpsctl-sshd.local)" || return $?
-    if awk -F= '/^[[:space:]]*banaction[[:space:]]*=/ {gsub(/[[:space:]]/, "", $2); if ($2=="nftables-multiport") found=1} END {exit !found}' "$config"; then return 0; fi
-    metadata="$(vps_cmd_system_path /var/lib/vpsctl/security/fail2ban/metadata)" || return $?
-    candidate="$directory/fail2ban.candidate"
-    awk 'BEGIN {n=0} /^[[:space:]]*banaction[[:space:]]*=/ {print "banaction = nftables-multiport"; n++; next} {print} END {if (n!=1) exit 10}' "$config" >"$candidate" || return 10
-    vps_cmd_atomic_write /etc/fail2ban/jail.d/99-vpsctl-sshd.local 0600 <"$candidate" || return $?
-    digest="$(sha256sum -- "$candidate")" || return 20
-    digest="${digest%% *}"
-    printf '%s\n' "$digest" | vps_cmd_atomic_write /var/lib/vpsctl/security/fail2ban/config.sha256 0600 || return $?
-    vps_cmd_require_no_symlink_components "$metadata" || return $?
-    awk -F '\t' -v hash="$digest" 'BEGIN {OFS="\t"} $1=="config_sha256" {$2=hash} $1=="banaction" {$2="nftables-multiport"} {print}' "$metadata" >"$directory/fail2ban.metadata" || return 20
-    vps_cmd_atomic_write /var/lib/vpsctl/security/fail2ban/metadata 0600 <"$directory/fail2ban.metadata" || return $?
-    if command -v fail2ban-client >/dev/null 2>&1; then
-        fail2ban-client -t >/dev/null || return 20
-        if jq -e '.fail2ban.active' "$directory/state.json" >/dev/null; then
-            vps_cmd_run fail2ban-client reload --restart sshd || return 20
-            fail2ban-client ping >/dev/null && fail2ban-client status sshd >/dev/null || return 20
-        fi
-    fi
 }
 
 nft_cli_legacy_migrate_proxy_runtime() {
@@ -229,12 +180,10 @@ nft_cli_legacy_begin() {
     done
     if [[ "$installed" == true && "$manager" == apt-get ]]; then nft_cli_legacy_backup_deb "$directory" || return $?; fi
     nft_cli_legacy_sysctls >"$directory/sysctls.tsv" || return $?
-    nft_cli_legacy_check_fail2ban || return $?
     jq -n --arg init "$NFT_LEGACY_INIT" --arg manager "$manager" --arg package "$package_state" \
         --argjson installed "$installed" --arg ua "$ufw_active" --arg ub "$ufw_boot" \
         --argjson rfw "$rfw" --arg ra "$rfw_active" --arg rb "$rfw_boot" \
-        --argjson f2b "$NFT_LEGACY_F2B" --argjson f2b_active "$NFT_LEGACY_F2B_ACTIVE" \
-        '{schema_version:1,init:$init,manager:$manager,ufw:{installed:$installed,package:$package,active:$ua,boot:$ub},rfw:{managed:$rfw,active:$ra,boot:$rb},fail2ban:{managed:$f2b,active:$f2b_active}}' >"$directory/state.json" || return 20
+        '{schema_version:1,init:$init,manager:$manager,ufw:{installed:$installed,package:$package,active:$ua,boot:$ub},rfw:{managed:$rfw,active:$ra,boot:$rb}}' >"$directory/state.json" || return 20
     chmod 0600 -- "$directory/state.json" "$directory/sysctls.tsv" || return 20
 }
 
@@ -245,7 +194,6 @@ nft_cli_legacy_retire() {
     NFT_LEGACY_INIT="$(jq -r .init "$directory/state.json")" || return 10
     : >"$directory/retirement-started" || return 20
     nft_cli_legacy_migrate_proxy_runtime || return $?
-    nft_cli_legacy_migrate_fail2ban "$directory" || return $?
     if jq -e '.ufw.installed' "$directory/state.json" >/dev/null; then
         vps_cmd_run env LC_ALL=C ufw --force disable || return 20
         if [[ "$NFT_LEGACY_INIT" == systemd ]]; then
@@ -409,12 +357,6 @@ nft_cli_legacy_restore() {
             vps_cmd_run systemctl start rfw.service || failed=1
             systemctl is-active --quiet rfw.service || failed=1
         else vps_cmd_run systemctl stop rfw.service || failed=1; fi
-    fi
-    if jq -e '.fail2ban.managed and .fail2ban.active' "$directory/state.json" >/dev/null; then
-        if ! vps_cmd_run fail2ban-client reload --restart sshd; then
-            vps_cmd_run systemctl restart fail2ban.service || failed=1
-        fi
-        fail2ban-client ping >/dev/null && fail2ban-client status sshd >/dev/null || failed=1
     fi
     nft_cli_legacy_restore_sysctls "$directory" || failed=1
     ((failed == 0)) && return 0

@@ -91,11 +91,6 @@ test_init_and_paths() {
     fi
     vps_cmd_require_root || test_fail "testing mode should authorize root requirement"
     test_assert_equal "trim me" "$(vps_cmd_trim $' \ttrim me \n')" "trim"
-    test_assert_equal "on" "$(vps_cmd_parse_on_off YES)" "on parser"
-    test_assert_equal "off" "$(vps_cmd_parse_on_off 0)" "off parser"
-    if vps_cmd_parse_on_off maybe >/dev/null; then
-        test_fail "invalid on/off value was accepted"
-    fi
     if (VPSCTL_INSTALL_DEPS=maybe; vps_cmd_init "test-command" "$TEST_ROOT" >/dev/null 2>&1); then
         test_fail "invalid install-deps boolean was accepted"
     fi

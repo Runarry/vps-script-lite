@@ -1017,7 +1017,7 @@ test_private_modules_and_shared_boundaries() (
             mv "$tree/missing" "$tree/$path"
         done <<<"$files"
     done
-    for bundle in shared-command shared-nftables shared-server-test shared-backup network-bbr system-swap system-backup system-backup-docker system-backup-repo security-fail2ban; do
+    for bundle in shared-command shared-nftables shared-server-test shared-backup network-bbr system-swap system-backup system-backup-docker system-backup-repo security-access; do
         status=0
         vps_distribution_archive_path_allowed "$bundle" lib/distribution.sh || status=$?
         assert_equal 1 "$status" "$bundle may overwrite core"

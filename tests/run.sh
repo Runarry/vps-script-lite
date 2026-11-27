@@ -39,7 +39,6 @@ for syntax_file in \
     "${TEST_ROOT}"/commands/system/kernel/*.sh \
     "${TEST_ROOT}/commands/security/access.sh" \
     "${TEST_ROOT}"/commands/security/access/*.sh \
-    "${TEST_ROOT}/commands/security/fail2ban.sh" \
     "${TEST_ROOT}/commands/security/tls.sh" \
     "${TEST_ROOT}"/commands/security/tls/*.sh \
     "${TEST_ROOT}/commands/service/proxy.sh" \
@@ -56,6 +55,9 @@ for syntax_file in \
     "${TEST_ROOT}/scripts/po0-relay.sh" \
     "${TEST_ROOT}/tests/unit/test-po0-relay.sh" \
     "${TEST_ROOT}/tests/integration/test-po0-relay-real.sh" \
+    "${TEST_ROOT}/scripts/ix-relay.sh" \
+    "${TEST_ROOT}/tests/unit/test-ix-relay.sh" \
+    "${TEST_ROOT}/tests/integration/test-ix-relay-real.sh" \
     "${TEST_ROOT}/tests/integration/test-network-tune-real.sh" \
     "${TEST_ROOT}/tests/integration/test-network-tune-boot-real.sh" \
     "${TEST_ROOT}/tests/unit/test-libraries.sh" \
@@ -92,7 +94,6 @@ for syntax_file in \
     "${TEST_ROOT}/tests/unit/test-system-kernel-grub.sh" \
     "${TEST_ROOT}/tests/unit/test-system-kernel-grub-install.sh" \
     "${TEST_ROOT}/tests/unit/test-security-access.sh" \
-    "${TEST_ROOT}/tests/unit/test-security-fail2ban.sh" \
     "${TEST_ROOT}/tests/unit/test-security-tls.sh" \
     "${TEST_ROOT}/tests/unit/test-server-test.sh" \
     "${TEST_ROOT}/tests/unit/test-service-proxy.sh" \
@@ -118,7 +119,6 @@ for syntax_file in \
     "${TEST_ROOT}/tests/integration/test-service-proxy-relay-cores-real.sh" \
     "${TEST_ROOT}/tests/integration/test-service-proxy-relay-real.sh" \
     "${TEST_ROOT}"/tests/integration/test-*nftables*-real.sh \
-    "${TEST_ROOT}/tests/integration/test-security-fail2ban-real.sh" \
     "${TEST_ROOT}/tests/integration/test-security-access-pubkey-real.sh" \
     "${TEST_ROOT}/tests/integration/test-security-access-policy-real.sh" \
     "${TEST_ROOT}/tests/integration/test-security-tls-real.sh" \
@@ -143,6 +143,7 @@ bash "${TEST_ROOT}/tests/unit/test-offline-build.sh"
 bash "${TEST_ROOT}/tests/unit/test-offline-distribution.sh"
 bash "${TEST_ROOT}/tests/unit/test-offline-runtime.sh"
 bash "${TEST_ROOT}/tests/unit/test-po0-relay.sh"
+bash "${TEST_ROOT}/tests/unit/test-ix-relay.sh"
 bash "${TEST_ROOT}/tests/unit/test-network-bbr.sh"
 for tune_test in "${TEST_ROOT}"/tests/unit/test-network-tune-*.py; do
     python3 -B "$tune_test"
@@ -168,7 +169,6 @@ bash "${TEST_ROOT}/tests/unit/test-system-kernel-inventory.sh"
 bash "${TEST_ROOT}/tests/unit/test-system-kernel-grub.sh"
 bash "${TEST_ROOT}/tests/unit/test-system-kernel-grub-install.sh"
 bash "${TEST_ROOT}/tests/unit/test-security-access.sh"
-bash "${TEST_ROOT}/tests/unit/test-security-fail2ban.sh"
 bash "${TEST_ROOT}/tests/unit/test-security-tls.sh"
 bash "${TEST_ROOT}/tests/unit/test-server-test.sh"
 bash "${TEST_ROOT}/tests/unit/test-service-proxy.sh"

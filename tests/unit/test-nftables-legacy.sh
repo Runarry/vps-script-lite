@@ -62,6 +62,10 @@ vps_cmd_run() {
 systemctl() {
     local operation="$1" service="${2:-}"
     service="${service%.service}"
+    if [[ "$service" == fail2ban ]]; then
+        printf 'systemctl %s\n' "$*" >>"$WORK/fail2ban.calls"
+        return
+    fi
     case "$operation" in
         is-active)
             if [[ "$service" == --quiet ]]; then
@@ -89,6 +93,7 @@ systemctl() {
         *) return 2 ;;
     esac
 }
+fail2ban-client() { printf 'fail2ban-client %s\n' "$*" >>"$WORK/fail2ban.calls"; }
 ip() {
     if [[ -e "$WORK/services/rfw-active" || -e "$WORK/stuck-xdp" ]]; then
         printf '[{"ifname":"eth0","xdp":{"prog":{"id":42,"name":"rfw"}}}]\n'
@@ -131,12 +136,44 @@ nft_cli_legacy_retire "$WORK/before"
 nft_cli_legacy_finish "$WORK/before"
 [[ ! -e "$WORK/services/ufw-installed" && ! -e "$VPSCTL_SYSTEM_ROOT/usr/local/bin/rfw" ]] || fail 'retirement left old backends'
 [[ -f "$VPSCTL_SYSTEM_ROOT/etc/ufw/applications.d/openssh-server" ]] || fail 'foreign profile removed'
+
+# Simulate a snapshot written when the firewall manager also owned this jail.
+fail2ban_paths=(
+    /etc/fail2ban/jail.d/99-vpsctl-sshd.local
+    /var/lib/vpsctl/security/fail2ban/metadata
+    /var/lib/vpsctl/security/fail2ban/config.sha256
+)
+fail2ban_live_files=()
+for logical in "${fail2ban_paths[@]}"; do
+    live_file="$VPSCTL_SYSTEM_ROOT$logical"
+    archive_file="$WORK/before/files$logical"
+    mkdir -p -- "${live_file%/*}" "${archive_file%/*}"
+    printf 'current %s\n' "$logical" >"$live_file"
+    printf 'archived %s\n' "$logical" >"$archive_file"
+    fail2ban_live_files+=("$live_file")
+done
+printf '# Managed by vpsctl security fail2ban.\n[sshd]\nbanaction = iptables-multiport\n' >"${fail2ban_live_files[0]}"
+fail2ban_before="$(sha256sum -- "${fail2ban_live_files[@]}")"
+jq '.fail2ban = {managed:true,active:true}' "$WORK/before/state.json" >"$WORK/old-state.json"
+mv -- "$WORK/old-state.json" "$WORK/before/state.json"
+
+assert_fail2ban_untouched() {
+    [[ "$(sha256sum -- "${fail2ban_live_files[@]}")" == "$fail2ban_before" ]] || fail 'restore changed existing jail or state files'
+    [[ ! -e "$WORK/fail2ban.calls" ]] || fail 'legacy firewall operation called Fail2ban'
+}
 nft_cli_legacy_begin "$WORK/native-only"
+jq -e 'has("fail2ban") | not' "$WORK/native-only/state.json" >/dev/null || fail 'new snapshot recorded removed feature state'
+for logical in "${fail2ban_paths[@]}"; do
+    [[ ! -e "$WORK/native-only/files$logical" ]] || fail 'new snapshot copied removed feature files'
+done
 : >"$WORK/native-only/retirement-started"
 nft_cli_legacy_restore "$WORK/before"
 [[ "$(<"$VPSCTL_SYSTEM_ROOT/usr/local/bin/rfw")" == saved-binary ]] || fail 'binary did not restore'
+[[ -e "$WORK/services/ufw-installed" && -e "$WORK/services/ufw-active" && -e "$WORK/services/rfw-active" ]] || fail 'old snapshot did not restore UFW and RFW'
+assert_fail2ban_untouched
 nft_cli_legacy_restore "$WORK/native-only"
 [[ ! -e "$WORK/services/ufw-installed" && ! -e "$VPSCTL_SYSTEM_ROOT/usr/local/bin/rfw" ]] || fail 'failed restore compensation retained legacy backend'
+assert_fail2ban_untouched
 VPSCTL_DRY_RUN=1 nft_cli_legacy_begin "$WORK/dry"
 [[ ! -e "$WORK/dry" ]] || fail 'dry run created backup'
 printf 'PASS: legacy retirement, XDP retention refusal, package failure rollback, inverse restore and foreign profile preservation\n'

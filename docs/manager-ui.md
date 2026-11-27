@@ -77,7 +77,6 @@ UI 显示以下摘要：
     │   │   ├── 用户、密码与公钥
     │   │   ├── SSH 变更准备 / 新会话验证 / 提交 / 中止
     │   │   └── 状态与备份恢复
-    │   ├── Fail2ban 防护（fail2ban）
     │   └── TLS 证书（tls）
     │       ├── 查看 / 导入 / 替换 / 删除
     │       ├── ACME 申请与续期
@@ -102,7 +101,7 @@ UI 显示以下摘要：
         └── 卸载受管脚本（uninstall）
 ```
 
-主菜单不会扫描目录或推测功能分类，只显示固定注册表中已经登记的真实功能。业务领域登记 `network`、`system`、`security`、`service` 与 `test`，包含 `bbr`、`dns`、`ip-policy`、`nftables`、`tune`、`kernel`、`reinstall`、`swap`、`clean`、`backup`、`backup-docker`、`backup-repo`、`access`、`fail2ban`、`tls`、`proxy`、`tcping`、`iperf3`、`nodequality`、`tcpquality` 二十个入口，另有常驻 `self` 领域。用户选择功能后，入口立即无附加参数分发该公开脚本，由功能脚本进入自己的交互 UI、开始测试，或像轻量入口 `reinstall` 一样显示本地帮助；不再显示命令详情页，也不再要求输入 `r` 才运行。环境详情仍可通过非菜单命令 `vpsctl env` 查看。
+主菜单不会扫描目录或推测功能分类，只显示固定注册表中已经登记的真实功能。业务领域登记 `network`、`system`、`security`、`service` 与 `test`，包含 `bbr`、`dns`、`ip-policy`、`nftables`、`tune`、`kernel`、`reinstall`、`swap`、`clean`、`backup`、`backup-docker`、`backup-repo`、`access`、`tls`、`proxy`、`tcping`、`iperf3`、`nodequality`、`tcpquality` 十九个入口，另有常驻 `self` 领域。用户选择功能后，入口立即无附加参数分发该公开脚本，由功能脚本进入自己的交互 UI、开始测试，或像轻量入口 `reinstall` 一样显示本地帮助；不再显示命令详情页，也不再要求输入 `r` 才运行。环境详情仍可通过非菜单命令 `vpsctl env` 查看。
 
 网络调优追加为网络领域第 5 项。TTY 进入 TCP 缓冲区、出口队列、端口限速和诊断的编号菜单，非交互调用省略子命令时显示状态。独立 PO0 脚本的菜单 10 使用同一套调优界面。接口和恢复说明见[网络调优](network-tuning.md)。
 
@@ -161,7 +160,7 @@ UI 使用 ASCII 边框和可选 ANSI 语义色，适合普通 SSH 终端：青�
 
 ## 5. 当前边界
 
-管理入口已登记网络功能、系统内核、重装与 DD、Swap 管理、系统清理、访问管理、Fail2ban 防护、TLS 证书、代理管理、TCPing 探测监听与服务器测试。UI 只负责展示元数据、收集用户选择并分发。业务逻辑由各功能入口执行。
+管理入口已登记网络功能、系统内核、重装与 DD、Swap 管理、系统清理、访问管理、TLS 证书、代理管理、TCPing 探测监听与服务器测试。UI 只负责展示元数据、收集用户选择并分发。业务逻辑由各功能入口执行。
 
 网络功能的当前边界为：
 
@@ -174,8 +173,7 @@ UI 使用 ASCII 边框和可选 ANSI 语义色，适合普通 SSH 终端：青�
 - nftables 原生管理项目专属 `inet vpsctl_firewall` 表，支持 IPv4/IPv6 规则与服务端口联动；旧 UFW/RFW 入口不再注册，旧手工规则不导入。连接/UDP 包防护只限制连接数或包速率，不提供带宽限速。
 - 代理管理支持 systemd 与 OpenRC，平级管理 Xray 和 sing-box，并提供出口驱动的节点中转和独立 nftables 端口转发；内核安装和更新默认选择最新稳定版，也可选择最新预发布版或精确稳定/预发布 tag。通道不写入状态，后续无版本参数的更新仍默认稳定版；所有通道保持相同的来源、资产、摘要、版本、配置兼容性和原子替换校验。运行中的节点和中转配置变更会自动重启对应内核，内核二进制更新仍不自行重启，端口转发则立即原子生效。卸载默认保留配置与中转状态，彻底清除、级联删除、外部二进制原地更新和中断性重启均有独立确认。
 - 访问管理当前只支持 systemd 上的 SSH 服务编排，不将代理功能已有的 OpenRC 支持外推到 SSH。用户、密码、公钥和登录策略直接应用与 SSH 配置事务分开；SSH 事务需要新的 SSH 会话证明，准备、提交、中止和历史恢复均保留明确入口。
-- Fail2ban 当前只支持 systemd 上的 OpenSSH `sshd` jail；帮助和公开状态可在 init 能力缺失时进入诊断，其余安装、配置、服务、解封、验证和恢复操作仍受 systemd 能力门禁约束。
 - TLS 证书管理导入用户证书或通过钉死版本的 lego 申请 ACME 证书；live 路径是无符号链接的普通文件。续期 timer 仅支持 systemd。本功能不调用代理脚本；`--reload proxy` 只重载已知的代理 unit 名。
 - 服务器测试只在 Linux 上以 root 运行固定官方 HTTPS 地址下载的当前版本脚本，不支持演练或上游参数透传。NodeQuality 保留上游四项交互，TcpQuality 保留当前官方脚本自身的测试选项；两者都可能产生高 CPU、磁盘和网络负载并把报告上传到上游服务。入口只清理当前调用拥有的临时资源，`SIGKILL`、Shell 崩溃和主机异常不保证清理。
 
-详细子动作、路径、恢复和验收要求见 [`docs/network-settings.md`](network-settings.md)、[`docs/nftables-management.md`](nftables-management.md)、[`docs/kernel-management.md`](kernel-management.md)、[`docs/swap-management.md`](swap-management.md)、[`docs/system-clean.md`](system-clean.md)、[`docs/access-management.md`](access-management.md)、[`docs/fail2ban-management.md`](fail2ban-management.md)、[`docs/tls-management.md`](tls-management.md)、[`docs/proxy-management.md`](proxy-management.md) 与 [`docs/server-testing.md`](server-testing.md)。
+详细子动作、路径、恢复和验收要求见 [`docs/network-settings.md`](network-settings.md)、[`docs/nftables-management.md`](nftables-management.md)、[`docs/kernel-management.md`](kernel-management.md)、[`docs/swap-management.md`](swap-management.md)、[`docs/system-clean.md`](system-clean.md)、[`docs/access-management.md`](access-management.md)、[`docs/tls-management.md`](tls-management.md)、[`docs/proxy-management.md`](proxy-management.md) 与 [`docs/server-testing.md`](server-testing.md)。

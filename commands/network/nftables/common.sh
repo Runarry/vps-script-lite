@@ -112,7 +112,7 @@ nft_cli_business_lock() {
     directory="$(vps_cmd_system_path /run/vpsctl)" || return $?
     vps_cmd_require_no_symlink_components "$directory" || return $?
     mkdir -p -- "$directory" || return 20
-    for feature in security-access proxy security-tls security-fail2ban tcping iperf3 po0-relay; do
+    for feature in security-access proxy security-tls tcping iperf3 po0-relay; do
         path="$directory/$feature.lock"
         [[ "$feature" != po0-relay ]] || path="$(vps_cmd_system_path /run/lock/po0-relay.lock)"
         vps_cmd_require_no_symlink_components "$path" || return $?

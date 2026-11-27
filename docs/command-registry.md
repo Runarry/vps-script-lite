@@ -55,7 +55,7 @@ vpsctl list
 
 第一条用于源码树，第二条用于安装态。两者均只读检测本机环境并显示命令的“可用／受限”状态，不下载功能包。生命周期描述接口状态，不代表全部平台已经真实验收。
 
-各功能的参数、支持范围和恢复说明见[网络设置](network-settings.md)、[nftables 管理](nftables-management.md)、[系统内核](kernel-management.md)、[重装与 DD](reinstall-management.md)、[Swap 管理](swap-management.md)、[系统清理](system-clean.md)、[访问管理](access-management.md)、[Fail2ban](fail2ban-management.md)、[TLS 证书](tls-management.md)、[代理管理](proxy-management.md)、[TCP 探测监听](tcping-management.md)、[iperf3 测速服务端](iperf3-management.md)和[服务器测试](server-testing.md)。下文仅补充登记与分发需要区分的调用边界。
+各功能的参数、支持范围和恢复说明见[网络设置](network-settings.md)、[nftables 管理](nftables-management.md)、[系统内核](kernel-management.md)、[重装与 DD](reinstall-management.md)、[Swap 管理](swap-management.md)、[系统清理](system-clean.md)、[访问管理](access-management.md)、[TLS 证书](tls-management.md)、[代理管理](proxy-management.md)、[TCP 探测监听](tcping-management.md)、[iperf3 测速服务端](iperf3-management.md)和[服务器测试](server-testing.md)。下文仅补充登记与分发需要区分的调用边界。
 
 `optional-root` 表示只读查询、帮助或部分计划阶段可以普通用户运行；实际系统变更仍须 root 或在具体步骤提权。依赖只在当前动作实际需要且确实缺失时处理：真实执行的交互模式列出缺失项并询问是否安装，真实非交互安装必须显式提供 `--install-deps`。`--dry-run` 无需安装授权即可展示缺失依赖与安装计划，不询问、不写配置、不安装依赖、不启动或重启服务。
 
@@ -90,8 +90,6 @@ vpsctl list
 `service iperf3` 为单入口独立功能包，管理系统软件包和 systemd/OpenRC 服务端，默认端口 5201，声明 TCP/UDP 原生 nftables 需求。状态与帮助只读，卸载保留软件包；见 [iperf3 管理](iperf3-management.md)。
 
 `security access` 整体登记为 `linux,init:systemd`，状态查询在 Linux 上不要求 systemd，修改、交互菜单与事务操作仍要求受支持的 systemd 平台，不提供 OpenRC SSH 服务编排。帮助、公开状态和第二 SSH 会话证明可由普通用户运行；用户、密码、公钥、SSH 配置、防火墙、事务和备份的变更由功能脚本要求 root。`ssh apply` 确认后直接应用 root 与密码登录策略，完成备份、校验、reload 和失败恢复，不修改端口或防火墙。端口变更使用 `ssh prepare` 建立保留旧端口的候选配置，新的、符合目标登录策略的 SSH 会话运行 `session verify` 写入短期证明，再由原管理会话运行 `ssh commit`；验证失败或不再继续时使用 `ssh abort`。登录策略仍兼容显式 `ssh prepare` 事务，直接应用与事务的历史备份均由 `restore` 显式恢复。复杂的 include/Match/多值来源等无法安全归并的配置会在写入前拒绝。完整接口与恢复顺序见[访问管理](access-management.md)。
-
-`security fail2ban` 只管理 systemd 上的 OpenSSH `sshd` jail。受管配置位于独立的 `jail.d/*.local` 文件，安装和配置会先备份、测试完整 Fail2ban 配置，再启动或 reload 服务；状态会报告受管文件漂移和 SSH 端口不同步。已有非受管 `sshd` jail 时必须显式接管，卸载只撤销 vpsctl 配置，不删除软件包、用户配置或历史备份。完整接口与恢复顺序见[Fail2ban 管理](fail2ban-management.md)。
 
 `security tls` 登记为 `linux`，导入和查看不要求 systemd；续期 timer 由功能脚本在 systemd 上安装。帮助、状态、列表、详情和路径查询可由普通用户运行；导入、申请、续期、删除和卸载需要 root。ACME 使用钉死版本的 lego，live 证书是无符号链接的普通文件。完整接口见[TLS 证书管理](tls-management.md)。
 

@@ -78,6 +78,7 @@ test_cli() {
     test_contains "$output" "system backup-repo" "repository command listing"
     test_contains "$output" "security access" "access command listing"
     test_contains "$output" "security tls" "tls command listing"
+    test_not_contains "$output" "security fail2ban" "removed Fail2ban command listing"
     test_contains "$output" "service proxy" "proxy command listing"
     test_contains "$output" "service tcping" "tcping command listing"
     test_contains "$output" "service iperf3" "iperf3 command listing"
@@ -340,9 +341,9 @@ EOF
     [[ ! -e "$marker" ]] || test_fail 'child executed BASH_ENV or ENV startup hook'
 
     status=0
-    output="$(VPSCTL_DOWNLOAD_MARKER="$download_marker" bash "$sandbox/bin/vpsctl" system missing 2>&1)" || status=$?
-    [[ "$status" == 2 && ! -e "$download_marker" ]] || test_fail 'unknown command was loaded or did not return 2'
-    test_contains "$output" '未知命令' 'unknown command diagnostic'
+    output="$(VPSCTL_DOWNLOAD_MARKER="$download_marker" bash "$sandbox/bin/vpsctl" security fail2ban status 2>&1)" || status=$?
+    [[ "$status" == 2 && ! -e "$download_marker" ]] || test_fail 'removed Fail2ban command was loaded or did not return 2'
+    test_contains "$output" '未知命令：security fail2ban' 'removed Fail2ban command diagnostic'
     status=0
     output="$(VPSCTL_FIXTURE_KERNEL=Darwin VPSCTL_DOWNLOAD_MARKER="$download_marker" VPSCTL_DISPATCH_MARKER="$marker" bash "$sandbox/bin/vpsctl" network bbr --help 2>&1)" || status=$?
     [[ "$status" == 3 ]] || test_fail "non-Linux dispatch should return 3: $status $output"
@@ -373,7 +374,6 @@ EOF
 
     assert_feature_result 3 'glibc' network ip-policy status
     assert_feature_result 3 'Debian/Ubuntu' system kernel install --type official
-    assert_feature_result 3 'systemd' security fail2ban install
     assert_feature_result 3 'systemd 或 OpenRC' service iperf3 start
     assert_feature_result 3 'systemd 或 OpenRC' service tcping start
     assert_feature_result 3 'systemd 或 OpenRC' service proxy install --core sing-box
