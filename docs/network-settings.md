@@ -88,7 +88,7 @@ BBR 会按动作检查并在获授权后安装 `sysctl`、`modprobe`、`ip`、`t
 
 | 后端 | 管理目标与边界 |
 | --- | --- |
-| `systemd-resolved` | 使用项目专属的 resolved drop-in，并通过 resolved 重新加载；不直接覆盖其生成的 `/etc/resolv.conf` |
+| `systemd-resolved` | 全局上游写入 resolved drop-in。对 systemd-networkd 管理的活动 DHCP/IPv6 RA 链路，按实际匹配的 `.network` 文件写入专属 drop-in，关闭自动 DNS 并重载 networkd。多张网卡共用一个配置时只写一次 |
 | `NetworkManager` | 通过 `nmcli` 更新活动连接的 DNS 属性；连接配置文件仍由 NetworkManager 管理 |
 | `openresolv` | 更新 `/etc/resolvconf.conf`，以 `name_servers` 配合 nameserver replacement 只生成受管服务器，再由 openresolv 刷新；不把生成的 `/etc/resolv.conf` 当作静态文件覆盖 |
 | 静态 `resolv.conf` | 仅在确认没有其他管理器拥有该文件时原子替换 `/etc/resolv.conf` |
@@ -98,6 +98,10 @@ Alpine 使用 DHCP 时，udhcpc 或 dhcpcd 会默认覆盖 `/etc/resolv.conf`。
 旧版 Debian 的 legacy `resolvconf` 布局不具备足够一致的安全恢复语义，因此命令必须明确拒绝变更并返回前置条件错误；不得退化为直接覆盖 `/etc/resolv.conf`。用户应先迁移到受支持的 DNS 管理后端，再重新执行。
 
 后端行为以 [NetworkManager 设置契约](https://www.networkmanager.dev/docs/api/latest/nm-settings-nmcli.html)、[systemd-resolved 接口](https://www.freedesktop.org/software/systemd/man/org.freedesktop.resolve1.html)、[openresolv 配置说明](https://manpages.debian.org/bookworm/openresolv/resolvconf.conf.5.en.html)和 [Debian resolvconf](https://manpages.debian.org/unstable/resolvconf/resolvconf.8.en.html)为依据。
+
+resolved 后端同时核对全局和各网卡的活动上游。若静态配置、VPN 或来源不明的链路提供候选列表以外的上游，`set` 在写入 DNS 配置前返回 `3`，并报告接口和地址。systemd 249 提供的来源信息有限，例如仅有 IPv6 租约时，也可能触发此检查。
+
+在 networkd 运行的系统上，命令使用 `networkctl` 和 Python 3 读取实际匹配的配置。覆盖文件位于 `/etc/systemd/network/<生效文件名>.network.d/90-vpsctl-dns.conf`，DHCP 地址、网关和路由继续使用原配置。备份同时记录全局和网卡覆盖文件的原内容或原先缺失状态。旧版单文件备份仍按其原有范围恢复。
 
 各后端实际管理的原文件和元数据在变更前备份到 `/var/lib/vpsctl/backups/network/dns/`。备份标识和路径会显示在正常输出中，可传给 `restore --backup PATH/ID`；恢复时必须验证路径属于允许的备份范围、后端匹配且内容格式有效。
 

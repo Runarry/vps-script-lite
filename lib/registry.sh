@@ -36,7 +36,8 @@ vps_registry_bundle_files() {
         shared-command) printf '%s\n' lib/command.sh ;;
         shared-nftables) printf '%s\n' lib/nftables.sh lib/nftables/{schema.jq,render.jq,reconcile.jq,transactions.sh} ;;
         shared-server-test) printf '%s\n' lib/server-test.sh ;;
-        network-bbr | network-dns | network-ip-policy)
+        network-dns) printf '%s\n' commands/network/dns.sh lib/dns-networkd.sh lib/dns_networkd.py ;;
+        network-bbr | network-ip-policy)
             printf 'commands/network/%s.sh\n' "${1#network-}"
             ;;
         network-nftables) printf '%s\n' commands/network/nftables.sh commands/network/nftables/{common,inventory,rules,actions,menu,runtime,legacy}.sh scripts/po0-relay.sh ;;

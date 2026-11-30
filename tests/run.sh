@@ -11,6 +11,7 @@ for syntax_file in \
     "${TEST_ROOT}/bin/vpsctl" \
     "${TEST_ROOT}/lib/environment.sh" \
     "${TEST_ROOT}/lib/command.sh" \
+    "${TEST_ROOT}/lib/dns-networkd.sh" \
     "${TEST_ROOT}/lib/nftables.sh" \
     "${TEST_ROOT}"/lib/nftables/*.sh \
     "${TEST_ROOT}/lib/distribution.sh" \

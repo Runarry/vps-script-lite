@@ -537,7 +537,10 @@ setup_dns_set_fixture() {
     DNS_TEST_ROOT="$(mktemp -d "$TEST_SYSTEM_ROOT/dns-set.XXXXXX")"
     DNS_TEST_CALLS="$DNS_TEST_ROOT/calls"
     DNS_TEST_RUNTIME="$DNS_TEST_ROOT/runtime"
-    DNS_TEST_RESOLUTION_STATUS=0 DNS_TEST_BACKUP_STATUS=0 DNS_TEST_WRITE_STATUS=0 DNS_TEST_READ_FAILURE=""
+    DNS_TEST_RESOLUTION_STATUS=0 DNS_TEST_BACKUP_STATUS=0 DNS_TEST_WRITE_STATUS=0
+    DNS_TEST_READ_FAILURE="" DNS_TEST_WRITE_FAILURE_TARGET=""
+    DNS_TEST_RESOLVED_SHOW_LINKS=1
+    DNS_TEST_LINKS=()
     export VPSCTL_SYSTEM_ROOT="$DNS_TEST_ROOT"
     VPSCTL_DRY_RUN=0 VPSCTL_QUIET=0
     VPS_DNS_SERVERS=(1.1.1.1 8.8.8.8 2001:db8::53)
@@ -592,13 +595,18 @@ setup_dns_set_fixture() {
     }
     vps_cmd_lock() { record_dns_call lock "$1"; }
     vps_cmd_unlock() { record_dns_call unlock; }
-    vps_dns_backup_current() { record_dns_call backup "$1"; return "$DNS_TEST_BACKUP_STATUS"; }
+    if [[ "${2:-}" != real-backup ]]; then
+        vps_dns_backup_current() { record_dns_call backup "$1"; return "$DNS_TEST_BACKUP_STATUS"; }
+    fi
     vps_cmd_atomic_write() {
         local file
         record_dns_call write "$1"
-        ((DNS_TEST_WRITE_STATUS == 0)) || return "$DNS_TEST_WRITE_STATUS"
+        if [[ -z "$DNS_TEST_WRITE_FAILURE_TARGET" || "$1" == "$DNS_TEST_WRITE_FAILURE_TARGET" ]]; then
+            ((DNS_TEST_WRITE_STATUS == 0)) || return "$DNS_TEST_WRITE_STATUS"
+        fi
         file="$(vps_dns_path "$1")"
         cat >"$file.next" || return 20
+        chmod -- "$2" "$file.next" || return 20
         mv -- "$file.next" "$file"
     }
     vps_cmd_run() {
@@ -616,13 +624,27 @@ setup_dns_set_fixture() {
         printf '203.0.113.8 STREAM example.com\n'
         return "$DNS_TEST_RESOLUTION_STATUS"
     }
-    systemctl() { update_dns_runtime; }
+    systemctl() {
+        case "$1" in
+            is-active) return 3 ;;
+            restart) [[ "$2" == systemd-resolved ]] && update_dns_runtime ;;
+            *) return 1 ;;
+        esac
+    }
     resolvconf() { [[ "$1" == -u ]] || return 1; update_dns_runtime; }
     resolvectl() {
+        local index link server
         if [[ "$1" == dns ]]; then
             printf 'Global: '
             while IFS= read -r server; do printf '%s ' "$server"; done <"$DNS_TEST_RUNTIME"
             printf '\n'
+            [[ "$DNS_TEST_RESOLVED_SHOW_LINKS" == 1 ]] || return 0
+            for index in "${!DNS_TEST_LINKS[@]}"; do
+                link="${DNS_TEST_LINKS[$index]}"
+                printf 'Link %s (%s): ' "$((index + 2))" "$link"
+                while IFS= read -r server; do printf '%s ' "$server"; done <"$DNS_TEST_ROOT/links/$link/dns"
+                printf '\n'
+            done
         else
             [[ "$1" == flush-caches ]]
         fi
@@ -655,6 +677,155 @@ setup_dns_set_fixture() {
         else
             [[ "$1 $2" == 'connection reload' ]]
         fi
+    }
+}
+
+set_networkd_dns_sources() {
+    local links="$DNS_TEST_ROOT/links/$1"
+    printf 'DHCPv4 %s\nDHCPv6 %s\nNDisc %s\nstatic %s\nNDisc-DNR %s\n' "$2" "$3" "$4" "${5:-}" "${6:-}" >"$links/sources"
+}
+
+update_networkd_dns_runtime() {
+    local links="$DNS_TEST_ROOT/links/$1" section='' line source server setting
+    local -A suppressed=()
+    if [[ -f "$links/loaded-dropin" ]]; then
+        while IFS= read -r line; do
+            case "$line" in
+                '['*']') section="$line" ;;
+                UseDNS=no | UseDNR=no) suppressed["$section/${line%=no}"]=1 ;;
+            esac
+        done <"$links/loaded-dropin"
+    fi
+    : >"$links/active"
+    : >"$links/dns"
+    while IFS=' ' read -r source server; do
+        [[ -n "$server" ]] || continue
+        setting=UseDNS
+        case "$source" in
+            DHCPv4 | DHCPv6) section="[$source]" ;;
+            NDisc) section='[IPv6AcceptRA]' ;;
+            NDisc-DNR)
+                section='[IPv6AcceptRA]'
+                setting=UseDNR
+                ;;
+            *) section='[Network]' ;;
+        esac
+        [[ -z "${suppressed[$section/$setting]:-}" ]] || continue
+        printf '%s %s\n' "$source" "$server" >>"$links/active"
+        printf '%s\n' "$server" >>"$links/dns"
+    done <"$links/sources"
+}
+
+networkd_dns_dropin_path() {
+    local network
+    network="$(<"$DNS_TEST_ROOT/links/$1/network-file")"
+    printf '%s/etc/systemd/network/%s.d/90-vpsctl-dns.conf\n' "$DNS_TEST_ROOT" "${network##*/}"
+}
+
+load_networkd_dns_link() {
+    local link="$1" dropin="$2" loaded="$DNS_TEST_ROOT/links/$1/loaded-dropin"
+    if [[ -f "$dropin" ]]; then
+        cp -- "$dropin" "$loaded"
+    else
+        rm -f -- "$loaded"
+    fi
+    update_networkd_dns_runtime "$link"
+}
+
+add_networkd_dns_link() {
+    local link="$1" network_file="$2"
+    shift 2
+    DNS_TEST_LINKS+=("$link")
+    mkdir -p -- "$DNS_TEST_ROOT/links/$link"
+    printf '%s\n' "$network_file" >"$DNS_TEST_ROOT/links/$link/network-file"
+    set_networkd_dns_sources "$link" "$@"
+    load_networkd_dns_link "$link" "$(networkd_dns_dropin_path "$link")"
+}
+
+networkd_dns_status() {
+    python3 - "$DNS_TEST_ROOT/links" "$DNS_TEST_NETWORKD_LEGACY" "${DNS_TEST_LINKS[@]}" <<'PY'
+import ipaddress
+import json
+from pathlib import Path
+import sys
+
+interfaces = []
+legacy = sys.argv[2] == '1'
+for index, name in enumerate(sys.argv[3:], start=2):
+    link = Path(sys.argv[1]) / name
+    network = (link / 'network-file').read_text().strip()
+    dns = []
+    dnr = []
+    for row in (link / 'active').read_text().splitlines():
+        source, value = row.split()
+        ip = ipaddress.ip_address(value)
+        family = 2 if ip.version == 4 else 10
+        if source == 'NDisc-DNR':
+            dnr.append({'Family': family, 'Addresses': [list(ip.packed)], 'ConfigSource': 'NDisc'})
+        else:
+            dns.append({'Family': family, 'Address': list(ip.packed), 'ConfigSource': source})
+    interface = {'Index': index, 'Name': name, 'Type': 'ether', 'OperationalState': 'routable',
+                 'NetworkFile': network}
+    interface['SetupState' if legacy else 'AdministrativeState'] = 'configured' if network else 'unmanaged'
+    if not legacy:
+        interface['DNS'] = dns
+        interface['DNR'] = dnr
+    interfaces.append(interface)
+print(json.dumps({'Interfaces': interfaces}))
+PY
+}
+
+# The service stubs are called by the sourced DNS command.
+# shellcheck disable=SC2317
+setup_networkd_dns_fixture() {
+    setup_dns_set_fixture systemd-resolved real-backup
+    DNS_TEST_NETWORKD_LEGACY=0
+    DNS_TEST_GLOBAL_TARGET=/etc/systemd/resolved.conf.d/90-vpsctl-dns.conf
+    DNS_TEST_NETWORK=/run/systemd/network/10-netplan-eth.network
+    DNS_TEST_OTHER_NETWORK=/etc/systemd/network/20-secondary.network
+    DNS_TEST_NETWORK_TARGET="/etc/systemd/network/${DNS_TEST_NETWORK##*/}.d/90-vpsctl-dns.conf"
+    DNS_TEST_OTHER_NETWORK_TARGET="/etc/systemd/network/${DNS_TEST_OTHER_NETWORK##*/}.d/90-vpsctl-dns.conf"
+    mkdir -p -- "$DNS_TEST_ROOT${DNS_TEST_NETWORK%/*}" "$DNS_TEST_ROOT${DNS_TEST_OTHER_NETWORK%/*}"
+    printf '[Match]\nName=eth*\n[Network]\nDHCP=yes\nIPv6AcceptRA=yes\nDomains=lan.example\n' >"$DNS_TEST_ROOT$DNS_TEST_NETWORK"
+    cp -- "$DNS_TEST_ROOT$DNS_TEST_NETWORK" "$DNS_TEST_ROOT$DNS_TEST_OTHER_NETWORK"
+
+    systemctl() {
+        case "$1" in
+            is-active) [[ "${*: -1}" == systemd-networkd ]] ;;
+            restart) [[ "$2" == systemd-resolved ]] && update_dns_runtime ;;
+            *) return 1 ;;
+        esac
+    }
+    networkctl() {
+        local link dropin loaded IFS=' '
+        case "$*" in
+            --version)
+                if [[ "$DNS_TEST_NETWORKD_LEGACY" == 1 ]]; then
+                    printf 'systemd 249 (249.11)\n'
+                else
+                    printf 'systemd 257 (257.1)\n'
+                fi
+                ;;
+            *--json=*status*) networkd_dns_status ;;
+            reload)
+                for link in "${DNS_TEST_LINKS[@]}"; do
+                    dropin="$(networkd_dns_dropin_path "$link")"
+                    loaded="$DNS_TEST_ROOT/links/$link/loaded-dropin"
+                    if [[ -f "$dropin" || -f "$loaded" ]] && ! cmp -s -- "$dropin" "$loaded"; then
+                        record_dns_call reconfigured "$link"
+                        load_networkd_dns_link "$link" "$dropin"
+                    fi
+                done
+                ;;
+            'reconfigure '*)
+                shift
+                for link in "$@"; do
+                    record_dns_call reconfigured "$link"
+                    load_networkd_dns_link "$link" "$(networkd_dns_dropin_path "$link")"
+                done
+                ;;
+            *) return 1 ;;
+        esac
     }
 }
 
@@ -718,6 +889,215 @@ test_resolved_replaces_inherited_global_servers() (
         vps_dns_set >"$DNS_TEST_ROOT/output" 2>&1
         assert_dns_set_skipped "resolved $origin repeated set"
     ); done
+)
+
+test_resolved_suppresses_networkd_dns_across_links() (
+    local expected calls link
+    setup_networkd_dns_fixture
+    add_networkd_dns_link eth0 "$DNS_TEST_NETWORK" 192.0.2.53 2001:db8::54 fe80::53 '' 2001:db8::10
+    add_networkd_dns_link eth1 "$DNS_TEST_NETWORK" '' '' ''
+    printf '%s\n' '192.0.2.53:995#dns.example' '2001:db8::54' 'fe80::53%eth0' '[2001:db8::10]:853#dns.example' >"$DNS_TEST_ROOT/links/eth0/dns"
+    cp -- "$DNS_TEST_ROOT$DNS_TEST_NETWORK" "$DNS_TEST_ROOT/original.network"
+
+    (vps_dns_set) >"$DNS_TEST_ROOT/output" 2>&1
+    calls="$(<"$DNS_TEST_CALLS")"
+    expected="$(printf '%s\n' "${VPS_DNS_SERVERS[@]}")"
+    assert_equal "$expected" "$(<"$DNS_TEST_RUNTIME")" "resolved global upstreams"
+    assert_equal 1 "$(grep -Fxc "write $DNS_TEST_NETWORK_TARGET" "$DNS_TEST_CALLS")" "one write for the shared network file"
+    assert_equal 1 "$(grep -c '^run networkctl reload$' "$DNS_TEST_CALLS")" "one networkd reload for the shared file"
+    assert_not_contains "$calls" 'run networkctl reconfigure' "automatic networkd reload does not reconfigure twice"
+    assert_equal 3 "$(grep -Fxc 'UseDNR=no' "$DNS_TEST_ROOT$DNS_TEST_NETWORK_TARGET")" "modern networkd suppresses DHCP and RA designated resolvers"
+    assert_contains "$calls" 'run systemctl restart systemd-resolved' "resolved restart"
+    cmp -s -- "$DNS_TEST_ROOT/original.network" "$DNS_TEST_ROOT$DNS_TEST_NETWORK" || fail "networkd source file changed"
+    for link in eth0 eth1; do
+        assert_equal 1 "$(grep -Fxc "reconfigured $link" "$DNS_TEST_CALLS")" "$link reconfiguration"
+        assert_equal '' "$(<"$DNS_TEST_ROOT/links/$link/dns")" "$link has no DHCP or RA DNS"
+    done
+
+    set_networkd_dns_sources eth0 192.0.2.73 2001:db8::74 fe80::75 '' 2001:db8::11
+    set_networkd_dns_sources eth1 192.0.2.76 '' ''
+    for link in eth0 eth1; do
+        update_networkd_dns_runtime "$link"
+        assert_equal '' "$(<"$DNS_TEST_ROOT/links/$link/dns")" "$link has no DNS after lease and RA updates"
+    done
+    : >"$DNS_TEST_CALLS"
+    vps_dns_set >"$DNS_TEST_ROOT/output" 2>&1
+    assert_dns_set_skipped 'resolved networkd repeated set'
+
+    : >"$DNS_TEST_CALLS"
+    vps_dns_refresh_backend >"$DNS_TEST_ROOT/output" 2>&1
+    assert_contains "$(<"$DNS_TEST_CALLS")" 'run networkctl reconfigure' "standalone refresh reapplies unchanged networkd profiles"
+    for link in eth0 eth1; do
+        assert_equal 1 "$(grep -Fxc "reconfigured $link" "$DNS_TEST_CALLS")" "$link standalone reconfiguration"
+    done
+)
+
+test_resolved_suppresses_networkd_legacy_dhcpv4_dns() (
+    local state
+    setup_networkd_dns_fixture
+    DNS_TEST_NETWORKD_LEGACY=1
+    printf '[Match]\nName=eth0\n[Network]\nDHCP=ipv4\nIPv6AcceptRA=no\n' >"$DNS_TEST_ROOT$DNS_TEST_NETWORK"
+    add_networkd_dns_link eth0 "$DNS_TEST_NETWORK" 192.0.2.53 '' ''
+    state="$DNS_TEST_ROOT/run/systemd/netif"
+    mkdir -p -- "$state/leases" "$state/links"
+    printf 'DNS=192.0.2.53\n' >"$state/leases/2"
+    printf 'ADMIN_STATE=configured\nNETWORK_FILE=%s\nDNS=192.0.2.53\n' "$DNS_TEST_NETWORK" >"$state/links/2"
+
+    vps_dns_set >"$DNS_TEST_ROOT/output" 2>&1
+    assert_equal '' "$(<"$DNS_TEST_ROOT/links/eth0/dns")" "legacy networkd DHCPv4 DNS is suppressed"
+    assert_not_contains "$(<"$DNS_TEST_ROOT$DNS_TEST_NETWORK_TARGET")" 'UseDNR=' "legacy networkd omits unsupported UseDNR settings"
+)
+
+test_resolved_prepares_networkd_before_first_dns_lease() (
+    setup_networkd_dns_fixture
+    DNS_TEST_RESOLVED_SHOW_LINKS=0
+    add_networkd_dns_link eth0 "$DNS_TEST_NETWORK" '' '' ''
+
+    vps_dns_set >"$DNS_TEST_ROOT/output" 2>&1
+    [[ -f "$DNS_TEST_ROOT$DNS_TEST_NETWORK_TARGET" ]] || fail "resolved set missed active networkd before it reported link DNS"
+    assert_contains "$(<"$DNS_TEST_CALLS")" 'reconfigured eth0' "networkd reconfigures a link before the first DNS lease"
+
+    DNS_TEST_RESOLVED_SHOW_LINKS=1
+    set_networkd_dns_sources eth0 192.0.2.53 '' ''
+    update_networkd_dns_runtime eth0
+    assert_equal '' "$(<"$DNS_TEST_ROOT/links/eth0/dns")" "networkd suppresses DNS from the first DHCP lease"
+)
+
+test_resolved_refuses_unowned_networkd_dns_before_writing() (
+    local origin status calls
+    for origin in unknown static; do (
+        setup_networkd_dns_fixture
+        add_networkd_dns_link eth0 "$DNS_TEST_NETWORK" 192.0.2.53 '' ''
+        if [[ "$origin" == static ]]; then
+            printf 'DNS=192.0.2.77\n' >>"$DNS_TEST_ROOT$DNS_TEST_OTHER_NETWORK"
+            add_networkd_dns_link eth1 "$DNS_TEST_OTHER_NETWORK" '' '' '' 192.0.2.77
+        else
+            add_networkd_dns_link eth1 '' '' '' '' 192.0.2.77
+        fi
+        printf '192.0.2.77:995#dns.example\n' >"$DNS_TEST_ROOT/links/eth1/dns"
+
+        status=0
+        vps_dns_set >"$DNS_TEST_ROOT/output" 2>&1 || status=$?
+        assert_equal 3 "$status" "resolved refuses $origin link DNS"
+        assert_contains "$(<"$DNS_TEST_ROOT/output")" 'eth1' "resolved refusal identifies the $origin link"
+        assert_contains "$(<"$DNS_TEST_ROOT/output")" '192.0.2.77' "resolved refusal identifies the $origin DNS address"
+        calls="$(<"$DNS_TEST_CALLS")"
+        assert_not_contains "$calls" 'write ' "resolved $origin refusal does not write any target or backup"
+        assert_not_contains "$calls" 'run ' "resolved $origin refusal does not refresh"
+        [[ ! -e "$DNS_TEST_ROOT$DNS_TEST_GLOBAL_TARGET" && ! -e "$DNS_TEST_ROOT$DNS_TEST_NETWORK_TARGET" && ! -e "$DNS_TEST_ROOT$DNS_TEST_OTHER_NETWORK_TARGET" ]] || fail "resolved $origin refusal changed configuration"
+    ); done
+)
+
+test_resolved_networkd_set_dry_run() (
+    local output calls
+    setup_networkd_dns_fixture
+    add_networkd_dns_link eth0 "$DNS_TEST_NETWORK" 192.0.2.53 2001:db8::54 fe80::53
+    VPSCTL_DRY_RUN=1
+    output="$(vps_dns_set 2>&1)"
+    assert_contains "$output" "$DNS_TEST_GLOBAL_TARGET" "resolved dry-run global target"
+    assert_contains "$output" "$DNS_TEST_NETWORK_TARGET" "resolved dry-run network target"
+    assert_contains "$output" 'networkctl reload' "resolved dry-run networkd reload"
+    assert_contains "$output" 'eth0' "resolved dry-run identifies the affected link"
+    assert_not_contains "$output" 'networkctl reconfigure' "resolved dry-run plans a single networkd reconfiguration"
+    calls="$(<"$DNS_TEST_CALLS")"
+    assert_not_contains "$calls" 'write ' "resolved networkd dry-run does not write"
+    assert_not_contains "$calls" 'run ' "resolved networkd dry-run does not refresh"
+    assert_not_contains "$calls" 'lock ' "resolved networkd dry-run does not lock"
+    [[ ! -e "$DNS_TEST_ROOT$DNS_TEST_GLOBAL_TARGET" && ! -e "$DNS_TEST_ROOT$DNS_TEST_NETWORK_TARGET" ]] || fail "resolved networkd dry-run changed configuration"
+)
+
+test_resolved_networkd_restore_snapshot() (
+    local original saved global original_global calls
+    setup_networkd_dns_fixture
+    add_networkd_dns_link eth0 "$DNS_TEST_NETWORK" 192.0.2.53 '' ''
+    add_networkd_dns_link eth1 "$DNS_TEST_OTHER_NETWORK" '' 2001:db8::54 fe80::53
+    original="$DNS_TEST_ROOT$DNS_TEST_NETWORK_TARGET"
+    global="$DNS_TEST_ROOT$DNS_TEST_GLOBAL_TARGET"
+    mkdir -p -- "${original%/*}" "${global%/*}"
+    printf '# old link drop-in\n[DHCPv4]\nUseDNS=yes\n' >"$DNS_TEST_ROOT/original-network"
+    printf '# old global drop-in\n[Resolve]\nDNS=192.0.2.56\n' >"$DNS_TEST_ROOT/original-global"
+    cp -- "$DNS_TEST_ROOT/original-network" "$original"
+    cp -- "$DNS_TEST_ROOT/original-global" "$global"
+    chmod 0640 -- "$original"
+    load_networkd_dns_link eth0 "$original"
+
+    (vps_dns_set) >"$DNS_TEST_ROOT/output" 2>&1
+    saved="$(sed -n 's/^backup=//p' "$(vps_dns_backup_root)/latest")"
+    [[ -f "$saved" && -f "$DNS_TEST_ROOT$DNS_TEST_OTHER_NETWORK_TARGET" ]] || fail "resolved set omitted snapshot or second link target"
+
+    : >"$DNS_TEST_CALLS"
+    VPSCTL_DRY_RUN=1 vps_dns_restore --backup "$saved" >"$DNS_TEST_ROOT/output" 2>&1
+    assert_contains "$(<"$DNS_TEST_ROOT/output")" "$DNS_TEST_OTHER_NETWORK_TARGET" "resolved dry-run restore includes the absent target"
+    calls="$(<"$DNS_TEST_CALLS")"
+    assert_not_contains "$calls" 'write ' "resolved dry-run restore does not write"
+    assert_not_contains "$calls" 'run ' "resolved dry-run restore does not refresh"
+    [[ -f "$DNS_TEST_ROOT$DNS_TEST_OTHER_NETWORK_TARGET" ]] || fail "resolved dry-run restore removed the network drop-in"
+
+    : >"$DNS_TEST_CALLS"
+    vps_dns_restore --backup "$saved" >"$DNS_TEST_ROOT/output" 2>&1
+    cmp -s -- "$DNS_TEST_ROOT/original-network" "$original" || fail "resolved restore lost the previous network drop-in"
+    cmp -s -- "$DNS_TEST_ROOT/original-global" "$global" || fail "resolved restore lost the previous global drop-in"
+    assert_equal 640 "$(stat -c %a -- "$original")" "resolved restore retains network drop-in mode"
+    [[ ! -e "$DNS_TEST_ROOT$DNS_TEST_OTHER_NETWORK_TARGET" ]] || fail "resolved restore kept a previously absent network drop-in"
+    assert_equal '192.0.2.56' "$(<"$DNS_TEST_RUNTIME")" "resolved restore global DNS"
+    assert_equal '192.0.2.53' "$(<"$DNS_TEST_ROOT/links/eth0/dns")" "resolved restore eth0 DHCP DNS"
+    assert_equal $'2001:db8::54\nfe80::53' "$(<"$DNS_TEST_ROOT/links/eth1/dns")" "resolved restore eth1 DHCPv6 and RA DNS"
+    calls="$(<"$DNS_TEST_CALLS")"
+    assert_contains "$calls" 'run networkctl reload' "resolved restore reloads networkd"
+    assert_not_contains "$calls" 'run networkctl reconfigure' "resolved restore does not reconfigure links twice"
+    assert_equal 1 "$(grep -Fxc 'reconfigured eth0' "$DNS_TEST_CALLS")" "resolved restore reconfigures eth0 once"
+    assert_equal 1 "$(grep -Fxc 'reconfigured eth1' "$DNS_TEST_CALLS")" "resolved restore reconfigures eth1 once"
+)
+
+test_resolved_restores_legacy_global_backup() (
+    local kind dir backup global network
+    for kind in file absent; do (
+        setup_networkd_dns_fixture
+        add_networkd_dns_link eth0 "$DNS_TEST_NETWORK" 192.0.2.53 '' ''
+        dir="$(vps_dns_backup_root)/legacy"
+        global="$DNS_TEST_ROOT$DNS_TEST_GLOBAL_TARGET"
+        network="$DNS_TEST_ROOT$DNS_TEST_NETWORK_TARGET"
+        mkdir -p -- "$dir" "${global%/*}" "${network%/*}"
+        printf '[Resolve]\nDNS=1.1.1.1\n' >"$global"
+        printf '[DHCPv4]\nUseDNS=no\n' >"$DNS_TEST_ROOT/original-network"
+        cp -- "$DNS_TEST_ROOT/original-network" "$network"
+        if [[ "$kind" == file ]]; then
+            backup="$dir/90-vpsctl-dns.conf"
+            printf '[Resolve]\nDNS=192.0.2.56\n' >"$backup"
+        else
+            backup="$dir/.current-state"
+            printf 'VPSCTL_DNS_TARGET_WAS_ABSENT\n' >"$backup"
+        fi
+        printf 'backend=systemd-resolved\nkind=%s\ntarget=%s\nbackup=%s\n' "$kind" "$DNS_TEST_GLOBAL_TARGET" "$backup" >"$dir/metadata"
+        cp -- "$dir/metadata" "$(vps_dns_backup_root)/latest"
+
+        vps_dns_restore >"$DNS_TEST_ROOT/output" 2>&1
+        if [[ "$kind" == file ]]; then
+            cmp -s -- "$backup" "$global" || fail "resolved restore did not load the legacy global backup"
+        else
+            [[ ! -e "$global" ]] || fail "resolved restore did not remove the previously absent global drop-in"
+        fi
+        cmp -s -- "$DNS_TEST_ROOT/original-network" "$network" || fail "resolved legacy restore changed the network drop-in"
+        assert_not_contains "$(<"$DNS_TEST_CALLS")" 'run networkctl' "legacy resolved restore only refreshes resolved"
+    ); done
+)
+
+test_resolved_networkd_partial_write_keeps_recovery() (
+    local status=0
+    setup_networkd_dns_fixture
+    add_networkd_dns_link eth0 "$DNS_TEST_NETWORK" 192.0.2.53 '' ''
+    DNS_TEST_WRITE_STATUS=20
+    DNS_TEST_WRITE_FAILURE_TARGET="$DNS_TEST_NETWORK_TARGET"
+    (vps_dns_set) >"$DNS_TEST_ROOT/output" 2>&1 || status=$?
+    assert_equal 30 "$status" "resolved reports the partial write"
+    [[ -f "$DNS_TEST_ROOT$DNS_TEST_GLOBAL_TARGET" && ! -e "$DNS_TEST_ROOT$DNS_TEST_NETWORK_TARGET" ]] || fail "partial write fixture did not change only the global drop-in"
+    assert_contains "$(<"$DNS_TEST_ROOT/output")" 'vpsctl network dns restore' "partial write exposes a recovery command"
+    assert_not_contains "$(<"$DNS_TEST_CALLS")" 'run networkctl' "partial write does not reconfigure links"
+
+    DNS_TEST_WRITE_STATUS=0
+    vps_dns_restore >"$DNS_TEST_ROOT/output" 2>&1
+    [[ ! -e "$DNS_TEST_ROOT$DNS_TEST_GLOBAL_TARGET" && ! -e "$DNS_TEST_ROOT$DNS_TEST_NETWORK_TARGET" ]] || fail "partial write restore did not restore both missing targets"
+    assert_equal '192.0.2.53' "$(<"$DNS_TEST_ROOT/links/eth0/dns")" "partial write restore retains the original link DNS"
 )
 
 test_file_config_requires_exact_target_content() (
@@ -1159,6 +1539,14 @@ test_plain_replacement_preserves_directives
 test_openresolv_replacement
 test_repeated_set_skips_all_four_backends
 test_resolved_replaces_inherited_global_servers
+test_resolved_suppresses_networkd_dns_across_links
+test_resolved_suppresses_networkd_legacy_dhcpv4_dns
+test_resolved_prepares_networkd_before_first_dns_lease
+test_resolved_refuses_unowned_networkd_dns_before_writing
+test_resolved_networkd_set_dry_run
+test_resolved_networkd_restore_snapshot
+test_resolved_restores_legacy_global_backup
+test_resolved_networkd_partial_write_keeps_recovery
 test_file_config_requires_exact_target_content
 test_file_writers_do_not_commit_failed_generation
 test_nm_compares_all_target_properties

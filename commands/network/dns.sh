@@ -9,6 +9,8 @@ VPS_DNS_PROJECT_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -
 readonly VPS_DNS_PROJECT_ROOT
 # shellcheck source=../../lib/command.sh
 source "${VPS_DNS_PROJECT_ROOT}/lib/command.sh"
+# shellcheck source=../../lib/dns-networkd.sh
+source "${VPS_DNS_PROJECT_ROOT}/lib/dns-networkd.sh"
 vps_cmd_init "network dns" "$VPS_DNS_PROJECT_ROOT"
 
 VPS_DNS_BACKEND=""
@@ -42,13 +44,21 @@ vps_dns_require_writable_target() {
     local logical="$1" mapped parent options probe
     mapped="$(vps_dns_path "$logical")" || return 10
     vps_cmd_require_no_symlink_components "$mapped" || return $?
+    if [[ -e "$mapped" && ! -f "$mapped" ]]; then
+        vps_cmd_error "受管 DNS 目标必须是普通文件：$logical"
+        return 3
+    fi
     parent="${mapped%/*}"
+    probe="$parent"
+    while [[ ! -e "$probe" && "$probe" != / ]]; do
+        probe="${probe%/*}"
+        [[ -n "$probe" ]] || probe=/
+    done
+    if [[ ! -d "$probe" ]]; then
+        vps_cmd_error "受管 DNS 目标的上级路径不是目录：$probe"
+        return 3
+    fi
     if command -v findmnt >/dev/null 2>&1; then
-        probe="$parent"
-        while [[ ! -e "$probe" && "$probe" != / ]]; do
-            probe="${probe%/*}"
-            [[ -n "$probe" ]] || probe=/
-        done
         if options="$(findmnt -no OPTIONS --target "$probe" 2>/dev/null)"; then :; else
             vps_cmd_error "无法确定 $logical 所在文件系统的挂载选项"
             return 20
@@ -139,6 +149,19 @@ vps_dns_is_ipv6() {
 
 vps_dns_validate_server() {
     vps_dns_is_ipv4 "$1" || vps_dns_is_ipv6 "$1"
+}
+
+# resolvectl 可在地址后显示端口、网卡作用域和 TLS 服务器名。
+vps_dns_resolved_server_ip() {
+    local address="${1%%#*}"
+    if [[ "$address" == \[*\]* ]]; then
+        address="${address#\[}"
+        address="${address%%\]*}"
+    fi
+    address="${address%%\%*}"
+    if [[ "$address" =~ ^([0-9.]+):[0-9]+$ ]]; then address="${BASH_REMATCH[1]}"; fi
+    vps_dns_validate_server "$address" || return 1
+    printf '%s\n' "$address"
 }
 
 vps_dns_parse_servers() {
@@ -475,9 +498,42 @@ vps_dns_show() {
 
 vps_dns_backup_root() { vps_dns_path /var/lib/vpsctl/backups/network/dns; }
 
+vps_dns_backup_resolved_files() (
+    local root="$1" source="$2" directory manifest target mapped mode index=0
+    local -a targets=("$source" "${VPS_DNS_NETWORKD_TARGETS[@]}")
+    local -A seen=()
+
+    umask 077
+    directory="$(mktemp -d "${root}/$(date -u +%Y%m%dT%H%M%SZ).XXXXXX")" || return 20
+    manifest="$directory/manifest"
+    {
+        printf '%s\n' "${#targets[@]}" || return 20
+        for target in "${targets[@]}"; do
+            index=$((index + 1))
+            if ((index > 1)); then vps_dns_networkd_valid_target "$target" || return 20; fi
+            [[ -z "${seen[$target]:-}" ]] || return 20
+            seen[$target]=1
+            mapped="$(vps_dns_path "$target")" || return $?
+            vps_cmd_require_no_symlink_components "$mapped" || return $?
+            if [[ -f "$mapped" ]]; then
+                mode="$(stat -c '%a' -- "$mapped")" || return 20
+                [[ "$mode" =~ ^[0-7]{1,4}$ ]] || return 20
+                mode="000$mode"
+                cat -- "$mapped" >"$directory/$index.conf" || return 20
+                printf 'file\t%s\t%s\n' "${mode: -4}" "$target" || return 20
+            else
+                [[ ! -e "$mapped" ]] || return 3
+                printf 'absent\t-\t%s\n' "$target" || return 20
+            fi
+        done
+    } >"$manifest" || return 20
+    printf '%s\n' "$manifest"
+)
+
 vps_dns_backup_current() {
     local backend="$1" source backup root kind="file" state_logical property value metadata_logical
-    root="$(vps_dns_backup_root)"
+    VPS_DNS_BACKUP_PATH=""
+    root="$(vps_dns_backup_root)" || return $?
     case "$backend" in
         systemd-resolved) source="/etc/systemd/resolved.conf.d/90-vpsctl-dns.conf" ;;
         openresolv) source="/etc/resolvconf.conf" ;;
@@ -505,6 +561,9 @@ vps_dns_backup_current() {
         } | vps_dns_atomic_write "$state_logical" 0600 || return 20
         backup="$(vps_cmd_backup_file "dns" "$state_logical")" || return $?
         source="@networkmanager"
+    elif [[ "$backend" == systemd-resolved ]] && ((${#VPS_DNS_NETWORKD_TARGETS[@]} > 0)); then
+        kind="resolved-files"
+        backup="$(vps_dns_backup_resolved_files "$root" "$source")" || return $?
     elif [[ -f "$(vps_dns_path "$source")" && ! -L "$(vps_dns_path "$source")" ]]; then
         backup="$(vps_cmd_backup_file "dns" "$source")" || return $?
     else
@@ -528,6 +587,7 @@ vps_dns_backup_current() {
         printf 'target=%s\n' "$source"
         printf 'backup=%s\n' "$backup"
     } | vps_dns_atomic_write /var/lib/vpsctl/backups/network/dns/latest 0600 || return 20
+    VPS_DNS_BACKUP_PATH="$backup"
 }
 
 vps_dns_collect_search() {
@@ -593,9 +653,18 @@ vps_dns_resolved_content() {
 }
 
 vps_dns_write_resolved() {
-    local content
+    local content target
     content="$(vps_dns_resolved_content && printf '.')" || return 20
     printf '%s' "${content%.}" | vps_dns_atomic_write /etc/systemd/resolved.conf.d/90-vpsctl-dns.conf 0644 || return 20
+    for target in "${VPS_DNS_NETWORKD_TARGETS[@]}"; do
+        if content="$(vps_dns_networkd_content "$target" && printf '.')" &&
+            printf '%s' "${content%.}" | vps_dns_atomic_write "$target" 0644; then
+            continue
+        fi
+        vps_cmd_error "全局 DNS 已写入，但未能写入 $target"
+        vps_dns_report_restore
+        return 30
+    done
 }
 
 vps_dns_openresolv_content() {
@@ -683,20 +752,30 @@ vps_dns_nm_config_matches() {
     done
 }
 
-vps_dns_config_matches() {
-    local backend="$1" target generator file actual expected
-    case "$backend" in
-        networkmanager) vps_dns_nm_config_matches; return $? ;;
-        systemd-resolved) target=/etc/systemd/resolved.conf.d/90-vpsctl-dns.conf; generator=vps_dns_resolved_content ;;
-        openresolv) target=/etc/resolvconf.conf; generator=vps_dns_openresolv_content ;;
-        plain) target=/etc/resolv.conf; generator=vps_dns_plain_content ;;
-        *) return 1 ;;
-    esac
+vps_dns_file_matches() {
+    local target="$1" file actual expected
+    shift
     file="$(vps_dns_path "$target")" || return 1
     [[ -f "$file" && -r "$file" && ! -L "$file" ]] || return 1
     actual="$(cat -- "$file")" || return 1
-    expected="$("$generator")" || return 1
+    expected="$("$@")" || return 1
     [[ "$actual" == "$expected" ]]
+}
+
+vps_dns_config_matches() {
+    local backend="$1" target
+    case "$backend" in
+        networkmanager) vps_dns_nm_config_matches; return $? ;;
+        systemd-resolved)
+            vps_dns_file_matches /etc/systemd/resolved.conf.d/90-vpsctl-dns.conf vps_dns_resolved_content || return 1
+            for target in "${VPS_DNS_NETWORKD_TARGETS[@]}"; do
+                vps_dns_file_matches "$target" vps_dns_networkd_content "$target" || return 1
+            done
+            ;;
+        openresolv) vps_dns_file_matches /etc/resolvconf.conf vps_dns_openresolv_content ;;
+        plain) vps_dns_file_matches /etc/resolv.conf vps_dns_plain_content ;;
+        *) return 1 ;;
+    esac
 }
 
 vps_dns_refresh_backend() {
@@ -714,7 +793,11 @@ vps_dns_refresh_backend() {
             vps_cmd_run nmcli connection reload || return 20
             vps_cmd_run nmcli device reapply "$VPS_DNS_NM_DEVICE" || return 20
             ;;
-        systemd-resolved) vps_cmd_run systemctl restart systemd-resolved || return 20 ;;
+        systemd-resolved)
+            if [[ $# == 0 ]]; then vps_dns_networkd_discover managed || return $?; fi
+            vps_cmd_run systemctl restart systemd-resolved || return 20
+            vps_dns_networkd_refresh "${2:-reapply}" || return 20
+            ;;
         openresolv) vps_cmd_run resolvconf -u || return 20 ;;
         debian-resolvconf | conflict | unsafe-symlink)
             vps_cmd_error "DNS 后端所有权不明确，无法安全刷新"
@@ -760,9 +843,10 @@ vps_dns_effective_servers() {
     esac
     output="${output//$'\n'/ }"
     for token in $output; do
-        token="${token%%\%*}"
-        vps_dns_validate_server "$token" && printf '%s\n' "$token"
+        [[ "$token" == -- ]] && continue
+        vps_dns_resolved_server_ip "$token" || return 20
     done
+    return 0
 }
 
 vps_dns_verify_servers() {
@@ -838,8 +922,16 @@ vps_dns_verify() {
     vps_cmd_success "DNS 服务器与${resolution}验证通过"
 }
 
+vps_dns_report_restore() {
+    local command='vpsctl network dns restore'
+    if [[ -n "${VPS_DNS_BACKUP_PATH:-}" ]]; then
+        printf -v command '%s --backup %q' "$command" "$VPS_DNS_BACKUP_PATH"
+    fi
+    vps_cmd_error "可执行恢复命令：$command"
+}
+
 vps_dns_set() {
-    local backend status managed_target=""
+    local backend status managed_target="" target
     if vps_dns_test_candidates; then :; else
         status=$?
         [[ "$status" == 64 ]] && {
@@ -896,6 +988,14 @@ vps_dns_set() {
         vps_cmd_ensure_tools network-dns flock || return $?
         vps_cmd_lock "network-dns" || return $?
         trap 'vps_cmd_unlock; trap - RETURN' RETURN
+    fi
+    if [[ "$backend" == systemd-resolved ]]; then
+        vps_dns_networkd_discover || return $?
+        for target in "${VPS_DNS_NETWORKD_TARGETS[@]}"; do
+            vps_dns_require_writable_target "$target" || return $?
+        done
+    fi
+    if [[ "${VPSCTL_DRY_RUN:-0}" != "1" ]]; then
         if vps_dns_config_matches "$backend" && vps_dns_verify >/dev/null 2>&1; then
             vps_cmd_success "DNS 配置已一致且验证通过，无需重新应用"
             return 0
@@ -904,29 +1004,95 @@ vps_dns_set() {
     fi
     case "$backend" in
         networkmanager) vps_dns_write_nm || return 20 ;;
-        systemd-resolved) vps_dns_write_resolved || return 20 ;;
+        systemd-resolved) vps_dns_write_resolved || return $? ;;
         openresolv) vps_dns_write_openresolv || return 20 ;;
         plain) vps_dns_write_plain || return 20 ;;
     esac
-    if ! vps_dns_refresh_backend "$backend"; then
-        vps_cmd_error "DNS 已写入但刷新失败；可执行恢复命令：vpsctl network dns restore"
+    if ! vps_dns_refresh_backend "$backend" changed; then
+        vps_cmd_error "DNS 已写入但刷新失败"
+        vps_dns_report_restore
         return 30
     fi
     if [[ "${VPSCTL_DRY_RUN:-0}" != "1" ]] && ! vps_dns_verify; then
         vps_cmd_warning "更改后验证失败，新配置已保留"
-        vps_cmd_error "可执行恢复命令：vpsctl network dns restore"
+        vps_dns_report_restore
         return 30
     fi
     return 0
 }
 
+vps_dns_restore_resolved_files() {
+    local backup="$1" source="$2" count line state mode target mapped payload retry index=0 changed=0
+    local -n refresh_mode="$3"
+    local -a targets=() modes=() paths=()
+    local -A seen=()
+
+    [[ "${backup##*/}" == manifest ]] || return 10
+    {
+        IFS= read -r count || return 10
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            IFS=$'\t' read -r state mode target <<<"$line"
+            [[ "$line" == "$state"$'\t'"$mode"$'\t'"$target" ]] || return 10
+            index=$((index + 1))
+            if ((index == 1)); then
+                [[ "$target" == "$source" ]] || return 10
+            else
+                vps_dns_networkd_valid_target "$target" || return 10
+            fi
+            [[ -z "${seen[$target]:-}" ]] || return 10
+            seen[$target]=1
+            payload="${backup%/*}/$index.conf"
+            case "$state" in
+                file) [[ "$mode" =~ ^[0-7]{4}$ && -f "$payload" && ! -L "$payload" && -r "$payload" ]] || return 10 ;;
+                absent) [[ "$mode" == - && ! -e "$payload" && ! -L "$payload" ]] || return 10 ;;
+                *) return 10 ;;
+            esac
+            vps_dns_require_writable_target "$target" || return $?
+            mapped="$(vps_dns_path "$target")" || return $?
+            targets+=("$target")
+            modes+=("$mode")
+            paths+=("$mapped")
+        done
+    } <"$backup" || return 10
+    [[ "$index" == "$count" && "$index" -gt 1 ]] || return 10
+
+    for index in "${!targets[@]}"; do
+        target="${targets[index]}"
+        mapped="${paths[index]}"
+        mode="${modes[index]}"
+        if [[ "$mode" == - ]]; then
+            if [[ ! -e "$mapped" ]]; then
+                # Retrying after a partial restore can require reapplying an
+                # already removed drop-in even if reload sees no disk change.
+                if ((index > 0)); then refresh_mode=reapply; fi
+                [[ "${VPSCTL_DRY_RUN:-0}" == "1" ]] || continue
+            fi
+            if vps_cmd_run rm -f -- "$mapped"; then changed=1; continue; fi
+        elif vps_dns_atomic_write "$target" "$mode" <"${backup%/*}/$((index + 1)).conf"; then
+            changed=1
+            continue
+        fi
+        vps_cmd_error "无法恢复 DNS 配置文件：$target"
+        if ((changed)) && [[ "${VPSCTL_DRY_RUN:-0}" != "1" ]]; then
+            vps_cmd_warning "已恢复部分 DNS 配置文件"
+            printf -v retry '%q' "$backup"
+            vps_cmd_error "可执行重试命令：vpsctl network dns restore --backup $retry"
+            return 30
+        fi
+        return 20
+    done
+    VPS_DNS_NETWORKD_TARGETS=("${targets[@]:1}")
+}
+
 vps_dns_restore() {
     local selected="" record root target="" backup="" key value kind="" saved_backend="" current_backend connection="" device="" metadata selected_parent root_real status
-    local backend_count=0 kind_count=0 target_count=0 backup_count=0 latest_backend="" latest_kind="" latest_target=""
+    local backend_count=0 kind_count=0 target_count=0 backup_count=0 latest_backend="" latest_kind="" latest_target="" latest_record latest_after_lock retry
     local -a nm_args=()
     local -a nm_properties=(ipv4.dns ipv4.ignore-auto-dns ipv4.dns-search ipv4.dns-options ipv6.dns ipv6.ignore-auto-dns ipv6.dns-search ipv6.dns-options)
     local -A nm_seen=()
-    local property
+    local property networkd_refresh_mode=changed
+    VPS_DNS_NETWORKD_TARGETS=()
+    VPS_DNS_NETWORKD_LINKS=()
     while (($# > 0)); do
         case "$1" in
             --backup)
@@ -944,14 +1110,20 @@ vps_dns_restore() {
         esac
     done
     [[ "${VPSCTL_DRY_RUN:-0}" == "1" ]] || vps_cmd_require_root || return $?
-    root="$(vps_dns_backup_root)"
+    root="$(vps_dns_backup_root)" || return 10
+    vps_cmd_require_no_symlink_components "$root" || return 10
+    [[ -d "$root" ]] || {
+        vps_cmd_error "DNS 备份根目录缺失或不安全"
+        return 10
+    }
     record="${root}/latest"
     if [[ -z "$selected" ]]; then
-        [[ -f "$record" && ! -L "$record" ]] || {
+        [[ -f "$record" && -r "$record" && ! -L "$record" ]] || {
             vps_cmd_error "最新 DNS 备份元数据缺失或不安全"
             return 10
         }
-        while IFS='=' read -r key value; do
+        latest_record="$(cat -- "$record" && printf '.')" || return 10
+        while IFS='=' read -r key value || [[ -n "$key$value" ]]; do
             case "$key" in
                 backend)
                     latest_backend="$value"
@@ -971,19 +1143,16 @@ vps_dns_restore() {
                     ;;
                 *) return 10 ;;
             esac
-        done <"$record"
+        done < <(printf '%s' "${latest_record%.}")
         [[ "$backend_count" == 1 && "$kind_count" == 1 && "$target_count" == 1 && "$backup_count" == 1 ]] || return 10
     else
         backup="$selected"
     fi
-    [[ "$backup" == /* && -f "$backup" && ! -L "$backup" ]] || {
+    [[ "$backup" == /* && -f "$backup" && -r "$backup" && ! -L "$backup" ]] || {
         vps_cmd_error "备份文件缺失或不安全"
         return 10
     }
-    [[ -d "$root" && ! -L "$root" ]] || {
-        vps_cmd_error "DNS 备份根目录缺失或不安全"
-        return 10
-    }
+    vps_cmd_require_no_symlink_components "$backup" || return 10
     root_real="$(cd -- "$root" && pwd -P)" || return 10
     selected_parent="$(cd -- "${backup%/*}" && pwd -P)" || return 10
     [[ "$selected_parent" == "$root_real"/* ]] || {
@@ -992,12 +1161,12 @@ vps_dns_restore() {
     }
     backup="${selected_parent}/${backup##*/}"
     metadata="${selected_parent}/metadata"
-    [[ -f "$metadata" && ! -L "$metadata" ]] || {
+    [[ -f "$metadata" && -r "$metadata" && ! -L "$metadata" ]] || {
         vps_cmd_error "备份元数据缺失或不安全"
         return 10
     }
     backend_count=0 kind_count=0 target_count=0 backup_count=0
-    while IFS='=' read -r key value; do
+    while IFS='=' read -r key value || [[ -n "$key$value" ]]; do
         case "$key" in
             backend)
                 saved_backend="$value"
@@ -1023,7 +1192,7 @@ vps_dns_restore() {
         [[ "$latest_backend" == "$saved_backend" && "$latest_kind" == "$kind" && "$latest_target" == "$target" ]] || return 10
     fi
     case "$saved_backend:$kind:$target" in
-        networkmanager:networkmanager:@networkmanager | systemd-resolved:file:/etc/systemd/resolved.conf.d/90-vpsctl-dns.conf | systemd-resolved:absent:/etc/systemd/resolved.conf.d/90-vpsctl-dns.conf | openresolv:file:/etc/resolvconf.conf | openresolv:absent:/etc/resolvconf.conf | plain:file:/etc/resolv.conf | plain:absent:/etc/resolv.conf) ;;
+        networkmanager:networkmanager:@networkmanager | systemd-resolved:file:/etc/systemd/resolved.conf.d/90-vpsctl-dns.conf | systemd-resolved:absent:/etc/systemd/resolved.conf.d/90-vpsctl-dns.conf | systemd-resolved:resolved-files:/etc/systemd/resolved.conf.d/90-vpsctl-dns.conf | openresolv:file:/etc/resolvconf.conf | openresolv:absent:/etc/resolvconf.conf | plain:file:/etc/resolv.conf | plain:absent:/etc/resolv.conf) ;;
         *)
             vps_cmd_error "DNS 备份元数据组合无效"
             return 10
@@ -1035,7 +1204,7 @@ vps_dns_restore() {
         vps_cmd_error "当前 DNS 权威后端与备份后端不匹配"
         return 3
     }
-    if [[ "$target" == /* ]]; then vps_dns_require_writable_target "$target" || return $?; fi
+    if [[ "$target" == /* && "$kind" != resolved-files ]]; then vps_dns_require_writable_target "$target" || return $?; fi
     if [[ "${VPSCTL_DRY_RUN:-0}" != "1" ]]; then
         vps_cmd_ensure_tools network-dns flock || return $?
         if vps_cmd_confirm "是否从 $backup 恢复 DNS 配置？"; then :; else
@@ -1048,8 +1217,22 @@ vps_dns_restore() {
         fi
         vps_cmd_lock "network-dns" || return $?
         trap 'vps_cmd_unlock; trap - RETURN' RETURN
+        if [[ -z "$selected" ]]; then
+            if [[ ! -f "$record" || ! -r "$record" || -L "$record" ]] ||
+                ! latest_after_lock="$(cat -- "$record" && printf '.')" || [[ "$latest_after_lock" != "$latest_record" ]]; then
+                vps_cmd_error "最新 DNS 备份已变化，请重新执行恢复"
+                return 3
+            fi
+        fi
     fi
     case "$kind" in
+        resolved-files)
+            if vps_dns_restore_resolved_files "$backup" "$target" networkd_refresh_mode; then :; else
+                status=$?
+                [[ "$status" != 10 ]] || vps_cmd_error "DNS 备份清单或文件无效：$backup"
+                return "$status"
+            fi
+            ;;
         networkmanager)
             while IFS='=' read -r key value; do
                 case "$key" in
@@ -1093,12 +1276,22 @@ vps_dns_restore() {
             vps_dns_atomic_write "$target" 0644 <"$backup" || return 20
             ;;
     esac
-    if ! vps_dns_refresh_backend "$saved_backend"; then
+    if vps_dns_refresh_backend "$saved_backend" "$networkd_refresh_mode"; then :; else
+        status=$?
+        if [[ "${VPSCTL_DRY_RUN:-0}" == "1" ]]; then
+            vps_cmd_error "无法规划 DNS 后端刷新"
+            return "$status"
+        fi
+        printf -v retry '%q' "$backup"
         vps_cmd_warning "DNS 已恢复，但刷新失败"
-        vps_cmd_error "可执行重试命令：vpsctl network dns restore --backup $backup"
+        vps_cmd_error "可执行重试命令：vpsctl network dns restore --backup $retry"
         return 30
     fi
-    vps_cmd_success "已从 $backup 恢复 DNS 配置"
+    if [[ "${VPSCTL_DRY_RUN:-0}" == "1" ]]; then
+        vps_cmd_info "演练：将从 $backup 恢复 DNS 配置"
+    else
+        vps_cmd_success "已从 $backup 恢复 DNS 配置"
+    fi
 }
 
 vps_dns_prompt_test_args() {
