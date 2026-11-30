@@ -18,7 +18,6 @@ vps-script-lite/
 ├── README.md
 ├── bin/                    # 统一管理入口；只负责环境初始化与命令编排
 ├── commands/               # 独立功能脚本
-│   ├── backup/             # 预留目录，未登记命令
 │   ├── deploy/             # 预留目录，未登记命令
 │   ├── monitoring/         # 预留目录，未登记命令
 │   ├── network/            # 网络、DNS、防火墙和连通性
@@ -67,7 +66,7 @@ vps-script-lite/
 - 统一展示帮助、版本和可用命令。
 - 原样传递功能脚本的退出状态，不掩盖失败。
 
-入口不得实现软件安装、防火墙修改、备份等具体业务，也不得使用 `eval` 或由用户输入拼接可执行路径。命令必须通过固定登记信息解析。
+入口不得实现软件安装、防火墙修改等具体业务，也不得使用 `eval` 或由用户输入拼接可执行路径。命令必须通过固定登记信息解析。
 
 ### 3.2 功能脚本
 
@@ -131,7 +130,7 @@ vps-script-lite/
 /var/lib/vpsctl/self/                        # 安装、自更新、资产缓存元数据
 ```
 
-`core` 常驻，只包含 `bin/vpsctl`、`VERSION`、`environment.sh`、`registry.sh`、`ui.sh`、`distribution.sh`、`offline.sh` 和三个 self 命令。每个非 self 公开命令独立打包为 `<domain>-<action>`，文件边界和全部私有模块由 `lib/registry.sh` 的固定清单定义。所有功能依赖 `shared-command`；`network nftables`、`security access`、`security tls`、`service proxy`、`service tcping`、`service iperf3` 另依赖 `shared-nftables`；两项测试另依赖 `shared-server-test`；三个备份入口另依赖 `shared-backup`。`network-nftables` 还固定包含 `scripts/po0-relay.sh`，用于识别和协调既有独立 PO0 中转；它不另行登记为公开命令。默认在线安装首次执行功能或功能帮助时，按依赖顺序下载、校验、缓存，再分发。全局帮助、版本、环境、清单、菜单浏览和 self 状态保持离线。在线更新只获取目标版本的 manifest、安装器和 core，不预取旧缓存；不同版本的功能和共享库不得混用。功能卸载可在验证当前受管 release 后，持功能包下载锁删除该命令的固定文件和缓存标记；下次调用只恢复该功能包，在线安装重新下载，离线安装读取本地资源。
+`core` 常驻，只包含 `bin/vpsctl`、`VERSION`、`environment.sh`、`registry.sh`、`ui.sh`、`distribution.sh`、`offline.sh` 和三个 self 命令。每个非 self 公开命令独立打包为 `<domain>-<action>`，文件边界和全部私有模块由 `lib/registry.sh` 的固定清单定义。所有功能依赖 `shared-command`；`network nftables`、`security access`、`security tls`、`service proxy`、`service tcping`、`service iperf3` 另依赖 `shared-nftables`；两项测试另依赖 `shared-server-test`。`network-nftables` 还固定包含 `scripts/po0-relay.sh`，用于识别和协调既有独立 PO0 中转；它不另行登记为公开命令。默认在线安装首次执行功能或功能帮助时，按依赖顺序下载、校验、缓存，再分发。全局帮助、版本、环境、清单、菜单浏览和 self 状态保持离线。在线更新只获取目标版本的 manifest、安装器和 core，不预取旧缓存；不同版本的功能和共享库不得混用。功能卸载可在验证当前受管 release 后，持功能包下载锁删除该命令的固定文件和缓存标记；下次调用只恢复该功能包，在线安装重新下载，离线安装读取本地资源。
 
 `network nftables` 的完整装载顺序为 `shared-command` → `shared-nftables` → `service-proxy` → `network-nftables`。现有 `service-proxy` 包提供退役 UFW 前更新已安装代理中转运行时所需的同版本脚本；迁移在代理业务锁内直接复制固定文件，快照包含整个旧运行时，不调用代理公开入口，不安装内核二进制或代理服务，也不重启代理。包的文件所有权和数量保持不变。
 

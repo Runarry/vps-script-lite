@@ -4,7 +4,7 @@
 
 项目采用“一个管理入口、多个独立命令”的结构：管理入口只负责参数解析、固定命令登记、公共上下文和分发；每项实际功能原则上由一个公开入口脚本实现，复杂入口可拆为不单独分发的私有子模块。这样既能通过统一入口使用，也能单独运行、测试和排错。
 
-> 当前版本为 0.13.0，提供网络、系统内核、重装与 DD、Swap、系统清理、备份与恢复、访问、TLS 证书、代理、TCPing 探测监听、iperf3 测速服务端与服务器测试入口。支持演练的系统变更命令应先使用 `--dry-run` 并阅读对应恢复说明；内核变更需提前确认带外控制台或救援入口可用。重装与服务器测试会下载并运行第三方代码，不支持演练；重装在重启后可清除目标磁盘数据，服务器测试会产生明显 CPU/磁盘/网络负载。
+> 当前版本为 0.13.0，提供网络、系统内核、重装与 DD、Swap、系统清理、访问、TLS 证书、代理、TCPing 探测监听、iperf3 测速服务端与服务器测试入口。支持演练的系统变更命令应先使用 `--dry-run` 并阅读对应恢复说明；内核变更需提前确认带外控制台或救援入口可用。重装与服务器测试会下载并运行第三方代码，不支持演练；重装在重启后可清除目标磁盘数据，服务器测试会产生明显 CPU/磁盘/网络负载。
 
 应用、功能与 GitHub Release 分发统一使用 `0.13.0`。仓库根 `VERSION` 是规范版本源，tag 为 `v0.13.0`；发布资产、安装目录、`vpsctl self` 与命令行版本展示均使用同一版本号。
 
@@ -30,7 +30,6 @@
 - [系统重装与 DD](docs/reinstall-management.md)：Linux、Windows 与 RAW DD 快捷菜单、上游参数透传、取消重装及工具缓存清理。
 - [Swap 管理](docs/swap-management.md)：内存与 Swap 状态、自动容量、磁盘 Swap 替换和关闭、开机配置及失败恢复。
 - [系统清理](docs/system-clean.md)：脚本残留、按需功能包、软件包缓存、临时文件与归档 journal 的清理范围和演练；另见[验收记录](docs/system-clean-validation.md)。
-- [备份与恢复](docs/backup-management.md)：整机与 Docker 备份、WebDAV/S3 加密仓库、定时任务和独立恢复工具包；另见[验收记录](docs/backup-validation.md)。
 - [代理管理](docs/proxy-management.md)：Xray/sing-box 内核、节点、出口关联、端口转发、订阅、证书、日志与时间同步。
 - [代理机器接口](docs/proxy-machine-api.md)：可信本机 Agent 的 JSON 快照、版本冲突检查、原生变更与请求回执。
 - [TCPing 测试站点](docs/tcping-management.md)：按需管理独立的 TCP 探测监听服务及其端口。
@@ -92,6 +91,15 @@ curl -fsSL https://github.com/Runarry/vps-script-lite/releases/latest/download/v
 
 **自 v0.8.10 起采用 manifest schema 2，与 v0.8.9 按领域打包的 schema 1 不兼容。** v0.8.10 及之后的 schema 2 版本可通过 `vpsctl self update` 升级到 v0.13.0。从 v0.8.9 迁移时，请先下载并校验 v0.13.0 的安装器和 manifest，再运行 `vpsctl --non-interactive self uninstall --confirm-uninstall`（不加 `--purge`），然后执行新安装器。直接重跑安装器只会启动已有管理器；不要用旧版 `self update` 跨格式升级。普通卸载保留已部署服务、配置、功能状态和备份；反向迁移也使用普通卸载再安装。
 
+旧版的整机和 Docker 定时备份独立于管理器，升级后仍可运行。若启用了这些任务，请在升级到移除备份功能的版本前，以 root 在旧版中执行对应命令。
+
+```bash
+vpsctl --yes system backup uninstall
+vpsctl --yes system backup-docker uninstall
+```
+
+卸载停用对应调度并移除未使用的运行副本，保留配置、凭据、仓库和已有备份。详见 [v0.13.0 备份文档](https://github.com/Runarry/vps-script-lite/blob/v0.13.0/docs/backup-management.md#定时执行和保留)。
+
 安装后使用快捷命令 `vpsctl`。启动 `vpsctl` 只读取本地已安装内容，不联网检查更新；完成上述首次迁移后，需要查看或执行同格式分发更新时显式运行：
 
 ```text
@@ -128,7 +136,7 @@ bash "$tmp_dir/vpsctl.sh" --verified-manifest "$tmp_dir/vpsctl-manifest.tsv"
 
 安装和更新不再保存 `/var/lib/vpsctl/self/vpsctl.sh` 副本。旧版本遗留的副本不会被读取、校验或同步，也不影响更新与普通卸载；`system clean vpsctl` 可清除经核验的旧普通文件，`self uninstall --purge` 仍会随 self 目录将其清除。
 
-schema 2 分发中，`core` 仅包含入口、版本、环境检测、注册表、UI、分发逻辑（含离线资源支持）和 `self` 命令。默认在线安装时，每个非 self 公开命令单独发布 `<domain>-<action>` bundle，例如 `network-bbr`；首次执行功能（包括功能帮助）时才下载该功能及其固定共享依赖，浏览全局帮助、清单、环境、版本、菜单和 `self status` 不下载功能。所有功能依赖 `shared-command`；nftables、访问、TLS、代理、TCP 探测监听和 iperf3 另依赖 `shared-nftables`，两项服务器测试另依赖 `shared-server-test`，三个备份入口另依赖 `shared-backup`。已缓存功能可离线重复使用；`service tcping uninstall` 与 `service iperf3 uninstall` 成功后只删除自身功能包缓存，下次调用会重新下载该包。默认在线跨版本 `self update` 只获取 manifest、安装器和 core，新版本的功能重新按需下载，不预取旧缓存。文件名、版本、SHA-256、路径和文件类型校验仍保留，失败临时下载不会成为有效缓存。
+schema 2 分发中，`core` 仅包含入口、版本、环境检测、注册表、UI、分发逻辑（含离线资源支持）和 `self` 命令。默认在线安装时，每个非 self 公开命令单独发布 `<domain>-<action>` bundle，例如 `network-bbr`；首次执行功能（包括功能帮助）时才下载该功能及其固定共享依赖，浏览全局帮助、清单、环境、版本、菜单和 `self status` 不下载功能。所有功能依赖 `shared-command`；nftables、访问、TLS、代理、TCP 探测监听和 iperf3 另依赖 `shared-nftables`，两项服务器测试另依赖 `shared-server-test`。已缓存功能可离线重复使用；`service tcping uninstall` 与 `service iperf3 uninstall` 成功后只删除自身功能包缓存，下次调用会重新下载该包。默认在线跨版本 `self update` 只获取 manifest、安装器和 core，新版本的功能重新按需下载，不预取旧缓存。文件名、版本、SHA-256、路径和文件类型校验仍保留，失败临时下载不会成为有效缓存。
 
 `network nftables` 还会缓存同版本的 `service-proxy` 脚本包，用于在移除旧 UFW 前更新已经安装的代理中转后台运行时。这项依赖只提供迁移所需脚本，不安装 Xray/sing-box 二进制或代理服务，也不重启现有代理。
 
@@ -174,7 +182,7 @@ vpsctl --yes self update --offline-dir /root/vpsctl-offline
 
 包内包含全部项目脚本，以及网络设置、nftables、SSH、Xray/sing-box、TCPing/iperf3、lego/TLS、Swap 和清理所需的上游资产与系统依赖。Xray、sing-box、lego 使用构建开始时分别解析的最新稳定版，同次构建各架构版本一致；离线调用仅能使用包内版本，请求其他 tag 或预发布通道会报错。系统包取自对应发行版构建时的软件源，并包含完整依赖闭包。导入资源不会预装全部功能依赖；功能仍按需从本地 APT 仓库安装依赖，非交互调用继续使用全局 `--install-deps` 授权。
 
-离线包免去上述安装内容的外网下载，不改变服务本身的联网要求：ACME 申请与续期、DNS、NTP 和实际业务通信仍需可达的服务。备份、内核、重装和第三方综合测试虽包含本项目入口，其外部依赖未纳入完整离线范围。构建流程见[Release 资产与发布流程](docs/development-workflow.md#4-release-资产与发布流程)。
+离线包免去上述安装内容的外网下载，不改变服务本身的联网要求：ACME 申请与续期、DNS、NTP 和实际业务通信仍需可达的服务。内核、重装和第三方综合测试虽包含本项目入口，其外部依赖未纳入完整离线范围。构建流程见[Release 资产与发布流程](docs/development-workflow.md#4-release-资产与发布流程)。
 
 ## 从源码树运行主管理脚本
 
@@ -301,7 +309,7 @@ bash bin/vpsctl service proxy update --core xray --version vX.Y.Z
 - 目录骨架：已建立。
 - 当前版本：0.13.0。
 - 管理入口：提供环境检测、终端 UI、固定注册表和安全分发。
-- 功能命令：提供 `network bbr`、`network dns`、`network ip-policy`、`network nftables`、`network tune`、`system kernel`、`system reinstall`、`system swap`、`system clean`、`system backup`、`system backup-docker`、`system backup-repo`、`security access`、`security tls`、`service proxy`、`service tcping`、`service iperf3`、`test nodequality` 和 `test tcpquality`；均处于 `experimental` 生命周期。
+- 功能命令：提供 `network bbr`、`network dns`、`network ip-policy`、`network nftables`、`network tune`、`system kernel`、`system reinstall`、`system swap`、`system clean`、`security access`、`security tls`、`service proxy`、`service tcping`、`service iperf3`、`test nodequality` 和 `test tcpquality`；均处于 `experimental` 生命周期。
 - nftables：以端口放行 / 禁止、IP 访问控制、服务联动、更多管理和启用/停用五项组织菜单，统一管理 IPv4/IPv6 规则及连接防护。只管理项目专属表，支持与独立 PO0 中转共存；旧 UFW/RFW 命令已移除，旧手工规则不自动导入。防护速率表示连接数或 UDP 包速率，不是带宽限速。接口和生命周期见 [nftables 管理](docs/nftables-management.md)。
 - 公共函数库：提供环境检测、命令注册、终端 UI 及网络和服务命令所需公共能力。
 - 验收说明：所有项目测试与验证统一通过 `ssh host-vps-scripts` 在专用真实环境中执行；不得在当前系统或 WSL 中测试。发布前仍须按对应功能文档完成真实环境验收。

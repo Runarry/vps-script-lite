@@ -2,7 +2,7 @@
 
 `v0.10.0` 于 2026-10-30 10:21:25（Asia/Singapore）正式发布并设为 latest，非 prerelease。发布提交为 `b177ab6f1cb91a0ead38ac2b0143fb658c9ecbfb`；GitHub Actions [构建记录](https://github.com/Runarry/vps-script-lite/actions/runs/40990851201) 成功，正式 [Release](https://github.com/Runarry/vps-script-lite/releases/tag/v0.10.0) 提供完整 27 个 schema 2 资产。上一正式版本 `v0.9.1` 保留。
 
-本次发布实验性的整机备份、Docker 备份与加密仓库功能，包含定时任务和四项审查修复。功能基线为 `0567d4dd2fd4e4a1a967810a2a3340a892eefe23`；功能与平台验收边界见[备份验收记录](backup-validation.md)。发布准备仅调整版本与文档，不修改功能源码及测试，复用仍有效的功能验收结果。
+本次发布实验性的整机备份、Docker 备份与加密仓库功能，包含定时任务和四项审查修复。功能基线为 `0567d4dd2fd4e4a1a967810a2a3340a892eefe23`；功能与平台验收边界见 [v0.10.0 的备份验收记录](https://github.com/Runarry/vps-script-lite/blob/v0.10.0/docs/backup-validation.md)。发布准备仅调整版本与文档，不修改功能源码及测试，复用仍有效的功能验收结果。
 
 所有项目验证通过 `ssh host-vps-scripts` 执行。本轮独立发布目录为 `/var/tmp/vpsctl-release-0.10.0.VctsHH1e/`，下文证据路径均相对此目录；正式资产由标签触发的 GitHub Actions 构建为草稿，重新下载验收后再发布，没有用参考构建代替草稿验收。
 
@@ -54,4 +54,4 @@ PASS；`acceptance/public-smoke.log` 覆盖 latest/固定 tag 安装器和 manif
 
 ## 更新
 
-schema 2 用户运行 `vpsctl self update --version v0.10.0`。v0.8.9/schema 1 用户仍须按 README 校验目标安装器和 manifest，普通卸载管理器后重新安装。备份功能保持 experimental；本轮发布验收不扩大[功能验收记录](backup-validation.md)中的平台或数据库支持结论。
+schema 2 用户运行 `vpsctl self update --version v0.10.0`。v0.8.9/schema 1 用户仍须按 README 校验目标安装器和 manifest，普通卸载管理器后重新安装。备份功能保持 experimental；本轮发布验收不扩大 [v0.10.0 的备份验收记录](https://github.com/Runarry/vps-script-lite/blob/v0.10.0/docs/backup-validation.md)中的平台或数据库支持结论。

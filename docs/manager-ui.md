@@ -101,7 +101,7 @@ UI 显示以下摘要：
         └── 卸载受管脚本（uninstall）
 ```
 
-主菜单不会扫描目录或推测功能分类，只显示固定注册表中已经登记的真实功能。业务领域登记 `network`、`system`、`security`、`service` 与 `test`，包含 `bbr`、`dns`、`ip-policy`、`nftables`、`tune`、`kernel`、`reinstall`、`swap`、`clean`、`backup`、`backup-docker`、`backup-repo`、`access`、`tls`、`proxy`、`tcping`、`iperf3`、`nodequality`、`tcpquality` 十九个入口，另有常驻 `self` 领域。用户选择功能后，入口立即无附加参数分发该公开脚本，由功能脚本进入自己的交互 UI、开始测试，或像轻量入口 `reinstall` 一样显示本地帮助；不再显示命令详情页，也不再要求输入 `r` 才运行。环境详情仍可通过非菜单命令 `vpsctl env` 查看。
+主菜单不会扫描目录或推测功能分类，只显示固定注册表中已经登记的真实功能。业务领域登记 `network`、`system`、`security`、`service` 与 `test`，包含 `bbr`、`dns`、`ip-policy`、`nftables`、`tune`、`kernel`、`reinstall`、`swap`、`clean`、`access`、`tls`、`proxy`、`tcping`、`iperf3`、`nodequality`、`tcpquality` 十六个入口，另有常驻 `self` 领域。用户选择功能后，入口立即无附加参数分发该公开脚本，由功能脚本进入自己的交互 UI、开始测试，或像轻量入口 `reinstall` 一样显示本地帮助；不再显示命令详情页，也不再要求输入 `r` 才运行。环境详情仍可通过非菜单命令 `vpsctl env` 查看。
 
 网络调优追加为网络领域第 5 项。TTY 进入 TCP 缓冲区、出口队列、端口限速和诊断的编号菜单，非交互调用省略子命令时显示状态。独立 PO0 脚本的菜单 10 使用同一套调优界面。接口和恢复说明见[网络调优](network-tuning.md)。
 

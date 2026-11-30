@@ -212,9 +212,9 @@ if [[ "${VPSCTL_TEST_ONLY:-}" == release-delivery ]]; then
 fi
 
 expected_bundles=(
-    core shared-command shared-nftables shared-server-test shared-backup
+    core shared-command shared-nftables shared-server-test
     network-bbr network-dns network-ip-policy network-nftables network-tune
-    system-kernel system-reinstall system-swap system-clean system-backup system-backup-docker system-backup-repo
+    system-kernel system-reinstall system-swap system-clean
     security-access security-tls
     service-proxy service-tcping service-iperf3 test-nodequality test-tcpquality
 )
@@ -277,7 +277,7 @@ for bundle in "${expected_bundles[@]}"; do
     actual_files="$(tar -tzf "$archive" | grep -v '/$' | sort)"
     [[ "$actual_files" == "$expected_files" ]] || fail "unexpected files in $bundle"
 done
-for shared in command nftables server-test backup; do
+for shared in command nftables server-test; do
     assert_archive_has "${RELEASE_DIR}/vpsctl-shared-${shared}-${RELEASE_VERSION}.tar.gz" "lib/${shared}.sh"
 done
 for archive in "${RELEASE_DIR}"/*.tar.gz; do

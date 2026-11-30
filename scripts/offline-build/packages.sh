@@ -2,7 +2,7 @@
 # Required package seeds shared by collection and disconnected acceptance.
 packages=(
     apt dpkg debconf bash coreutils diffutils findutils grep sed gzip tar util-linux mount
-    procps libc-bin passwd systemd cron file less gnupg binutils
+    procps libc-bin passwd systemd gnupg
     jq curl ca-certificates openssl unzip python3 iperf3 iproute2 nftables iptables
     openssh-server openssh-client sudo dnsutils chrony kmod gawk
 )
