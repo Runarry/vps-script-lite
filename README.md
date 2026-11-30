@@ -4,9 +4,11 @@
 
 项目采用“一个管理入口、多个独立命令”的结构：管理入口只负责参数解析、固定命令登记、公共上下文和分发；每项实际功能原则上由一个公开入口脚本实现，复杂入口可拆为不单独分发的私有子模块。这样既能通过统一入口使用，也能单独运行、测试和排错。
 
-> 当前版本为 0.13.0，提供网络、系统内核、重装与 DD、Swap、系统清理、访问、TLS 证书、代理、TCPing 探测监听、iperf3 测速服务端与服务器测试入口。支持演练的系统变更命令应先使用 `--dry-run` 并阅读对应恢复说明；内核变更需提前确认带外控制台或救援入口可用。重装与服务器测试会下载并运行第三方代码，不支持演练；重装在重启后可清除目标磁盘数据，服务器测试会产生明显 CPU/磁盘/网络负载。
+> 当前版本为 0.14.0，提供网络、系统内核、重装与 DD、Swap、系统清理、访问、TLS 证书、代理、TCPing 探测监听、iperf3 测速服务端与服务器测试入口。支持演练的系统变更命令应先使用 `--dry-run` 并阅读对应恢复说明；内核变更需提前确认带外控制台或救援入口可用。重装与服务器测试会下载并运行第三方代码，不支持演练；重装在重启后可清除目标磁盘数据，服务器测试会产生明显 CPU/磁盘/网络负载。
 
-应用、功能与 GitHub Release 分发统一使用 `0.13.0`。仓库根 `VERSION` 是规范版本源，tag 为 `v0.13.0`；发布资产、安装目录、`vpsctl self` 与命令行版本展示均使用同一版本号。
+应用、功能与 GitHub Release 分发统一使用 `0.14.0`。仓库根 `VERSION` 是规范版本源，tag 为 `v0.14.0`；发布资产、安装目录、`vpsctl self` 与命令行版本展示均使用同一版本号。
+
+`v0.14.0` 移除整机备份、Docker 备份与恢复、备份仓库和 Fail2ban 管理入口。启用过定时备份的主机，请先按下方升级说明停用旧任务。本版还新增独立的 IX 多网卡中转脚本，并将 DNSPod 的证书签发和续期统一到腾讯云 DNS API。
 
 `v0.13.0` 新增 `vpsctl network tune` 和 PO0 单文件调优入口，提供 TCP 缓冲区估算与手动设置、网卡总出口整形、端口总额及每条 TCP 流限速。三项功能独立配置并可叠加，支持演练、持久化、失败回滚、旧优化服务接管与 BBR 队列保护。需要 Linux/systemd、Python 3.9 或更新版本；安装或升级管理器不会自动应用网络参数。用法及实际验收范围见[网络调优](docs/network-tuning.md)。
 
@@ -89,9 +91,9 @@ curl -fsSL https://github.com/Runarry/vps-script-lite/releases/latest/download/v
 
 仓库 `master` 的 `vpsctl.sh` 也会安装最新已发布版本，不会安装未发布的源码功能。它先读取 Release 清单、校验并运行同一版本的安装器，再由该安装器校验对应的包格式。若旧源码入口报 `unsupported manifest schema`，请改用上面的 Release 地址；该报错可能只是源码与已发布清单格式不同，不需要先卸载。
 
-**自 v0.8.10 起采用 manifest schema 2，与 v0.8.9 按领域打包的 schema 1 不兼容。** v0.8.10 及之后的 schema 2 版本可通过 `vpsctl self update` 升级到 v0.13.0。从 v0.8.9 迁移时，请先下载并校验 v0.13.0 的安装器和 manifest，再运行 `vpsctl --non-interactive self uninstall --confirm-uninstall`（不加 `--purge`），然后执行新安装器。直接重跑安装器只会启动已有管理器；不要用旧版 `self update` 跨格式升级。普通卸载保留已部署服务、配置、功能状态和备份；反向迁移也使用普通卸载再安装。
+**自 v0.8.10 起采用 manifest schema 2，与 v0.8.9 按领域打包的 schema 1 不兼容。** v0.8.10 及之后的 schema 2 版本可通过 `vpsctl self update` 升级到 v0.14.0。从 v0.8.9 迁移时，请先下载并校验 v0.14.0 的安装器和 manifest，再运行 `vpsctl --non-interactive self uninstall --confirm-uninstall`（不加 `--purge`），然后执行新安装器。直接重跑安装器只会启动已有管理器；不要用旧版 `self update` 跨格式升级。普通卸载保留已部署服务、配置、功能状态和备份；反向迁移也使用普通卸载再安装。
 
-旧版的整机和 Docker 定时备份独立于管理器，升级后仍可运行。若启用了这些任务，请在升级到移除备份功能的版本前，以 root 在旧版中执行对应命令。
+旧版的整机和 Docker 定时备份独立于管理器，升级后仍可运行。若启用了这些任务，请在升级到 v0.14.0 前，以 root 在旧版中执行对应命令。
 
 ```bash
 vpsctl --yes system backup uninstall
@@ -112,8 +114,8 @@ vpsctl self update --version vX.Y.Z  # 替换为已发布的同格式版本
 
 ```bash
 tmp_dir="$(mktemp -d)"
-# v0.13.0 使用 schema 2；从 v0.8.9 迁移时先校验本版本安装器和清单。
-base_url="https://github.com/Runarry/vps-script-lite/releases/download/v0.13.0"
+# v0.14.0 使用 schema 2；从 v0.8.9 迁移时先校验本版本安装器和清单。
+base_url="https://github.com/Runarry/vps-script-lite/releases/download/v0.14.0"
 curl -fL "$base_url/vpsctl.sh" -o "$tmp_dir/vpsctl.sh"
 curl -fL "$base_url/vpsctl-manifest.tsv" -o "$tmp_dir/vpsctl-manifest.tsv"
 awk -F '\t' '$1 == "asset" && $2 == "launcher" { print $4 "  vpsctl.sh" }' \
@@ -307,7 +309,7 @@ bash bin/vpsctl service proxy update --core xray --version vX.Y.Z
 
 - 规范：已建立。
 - 目录骨架：已建立。
-- 当前版本：0.13.0。
+- 当前版本：0.14.0。
 - 管理入口：提供环境检测、终端 UI、固定注册表和安全分发。
 - 功能命令：提供 `network bbr`、`network dns`、`network ip-policy`、`network nftables`、`network tune`、`system kernel`、`system reinstall`、`system swap`、`system clean`、`security access`、`security tls`、`service proxy`、`service tcping`、`service iperf3`、`test nodequality` 和 `test tcpquality`；均处于 `experimental` 生命周期。
 - nftables：以端口放行 / 禁止、IP 访问控制、服务联动、更多管理和启用/停用五项组织菜单，统一管理 IPv4/IPv6 规则及连接防护。只管理项目专属表，支持与独立 PO0 中转共存；旧 UFW/RFW 命令已移除，旧手工规则不自动导入。防护速率表示连接数或 UDP 包速率，不是带宽限速。接口和生命周期见 [nftables 管理](docs/nftables-management.md)。
