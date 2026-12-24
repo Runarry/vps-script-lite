@@ -108,9 +108,39 @@ EOF
 cat >"${TEST_FAKE_BIN}/tc" <<'EOF'
 #!/usr/bin/env bash
 set -Eeuo pipefail
+mq_leaf_options() {
+    case "$1" in
+        fq_codel)
+            printf '{"limit":10240,"flows":1024,"quantum":1514,"target":4999,"interval":99999,"memory_limit":33554432,"ecn":true,"drop_batch":64}'
+            ;;
+        fq)
+            printf '{"limit":10000,"flow_limit":100,"buckets":1024,"orphan_mask":1023,"quantum":3028,"initial_quantum":15140,"pacing":true,"low_rate_threshold":68750,"refill_delay":40000,"timer_slack":10000,"horizon":10000000,"horizon_drop":null,"bands":3,"priomap":[1,2,2,2,1,2,0,0,1,1,1,1,1,1,1,1],"weights":[589824,196608,65536]}'
+            ;;
+        pfifo_fast)
+            printf '{"bands":3,"priomap":[1,2,2,2,1,2,0,0,1,1,1,1,1,1,1,1]}'
+            ;;
+        *)
+            printf '{}'
+            ;;
+    esac
+}
 if [[ "$*" == "-j qdisc show dev eth0" ]]; then
     if [[ -f "${VPSCTL_SYSTEM_ROOT}/tc-tree.json" ]]; then
         cat "${VPSCTL_SYSTEM_ROOT}/tc-tree.json"
+    elif [[ "$(<"${VPSCTL_SYSTEM_ROOT}/tc-root-qdisc")" == "mq" ]]; then
+        handle="0:"
+        [[ ! -f "${VPSCTL_SYSTEM_ROOT}/tc-mq-handle" ]] || handle="$(<"${VPSCTL_SYSTEM_ROOT}/tc-mq-handle")"
+        leaf="fq_codel"
+        [[ ! -f "${VPSCTL_SYSTEM_ROOT}/tc-mq-leaf" ]] || leaf="$(<"${VPSCTL_SYSTEM_ROOT}/tc-mq-leaf")"
+        prefix=":"
+        [[ "$handle" == "0:" ]] || prefix="$handle"
+        opts="$(mq_leaf_options "$leaf")"
+        extra=""
+        if [[ -f "${VPSCTL_SYSTEM_ROOT}/tc-with-clsact" ]]; then
+            extra=',{"kind":"clsact","handle":"ffff:","parent":"ffff:fff1","options":{}}'
+        fi
+        printf '[{"kind":"mq","handle":"%s","root":true,"options":{}},{"kind":"%s","handle":"0:","parent":"%s2","options":%s},{"kind":"%s","handle":"0:","parent":"%s1","options":%s}%s]\n' \
+            "$handle" "$leaf" "$prefix" "$opts" "$leaf" "$prefix" "$opts" "$extra"
     else
         printf '[{"kind":"%s","handle":"0:","root":true,"options":{}}]\n' "$(<"${VPSCTL_SYSTEM_ROOT}/tc-root-qdisc")"
     fi
@@ -126,7 +156,22 @@ if [[ "$1 $2 $3" == "-j filter show" ]]; then
 fi
 if [[ "$*" == "qdisc show dev eth0" ]]; then
     printf '%s\n' "$*" >>"${VPSCTL_SYSTEM_ROOT}/tc-query.log"
-    printf 'qdisc %s 0: root refcnt 2\n' "$(<"${VPSCTL_SYSTEM_ROOT}/tc-root-qdisc")"
+    if [[ "$(<"${VPSCTL_SYSTEM_ROOT}/tc-root-qdisc")" == "mq" ]]; then
+        handle="0:"
+        [[ ! -f "${VPSCTL_SYSTEM_ROOT}/tc-mq-handle" ]] || handle="$(<"${VPSCTL_SYSTEM_ROOT}/tc-mq-handle")"
+        leaf="fq_codel"
+        [[ ! -f "${VPSCTL_SYSTEM_ROOT}/tc-mq-leaf" ]] || leaf="$(<"${VPSCTL_SYSTEM_ROOT}/tc-mq-leaf")"
+        prefix=":"
+        [[ "$handle" == "0:" ]] || prefix="$handle"
+        printf 'qdisc mq %s root\n' "$handle"
+        printf 'qdisc %s 0: parent %s2 limit 10240p\n' "$leaf" "$prefix"
+        printf 'qdisc %s 0: parent %s1 limit 10240p\n' "$leaf" "$prefix"
+        if [[ -f "${VPSCTL_SYSTEM_ROOT}/tc-with-clsact" ]]; then
+            printf 'qdisc clsact ffff: parent ffff:fff1\n'
+        fi
+    else
+        printf 'qdisc %s 0: root refcnt 2\n' "$(<"${VPSCTL_SYSTEM_ROOT}/tc-root-qdisc")"
+    fi
     if [[ -f "${VPSCTL_SYSTEM_ROOT}/fail-live-qdisc-read" ]]; then
         rm -f -- "${VPSCTL_SYSTEM_ROOT}/fail-live-qdisc-read"
         exit 20
@@ -136,6 +181,14 @@ fi
 printf '%s\n' "$*" >>"${VPSCTL_SYSTEM_ROOT}/tc.log"
 if [[ "$1" == "qdisc" && "$2" == "replace" ]]; then
     printf '%s\n' "$6" >"${VPSCTL_SYSTEM_ROOT}/tc-root-qdisc"
+    if [[ "$6" == "mq" ]]; then
+        printf '8001:\n' >"${VPSCTL_SYSTEM_ROOT}/tc-mq-handle"
+        cat "${VPSCTL_SYSTEM_ROOT}/proc/sys/net/core/default_qdisc" >"${VPSCTL_SYSTEM_ROOT}/tc-mq-leaf"
+        if [[ -f "${VPSCTL_SYSTEM_ROOT}/fail-live-mq-once" ]]; then
+            rm -f -- "${VPSCTL_SYSTEM_ROOT}/fail-live-mq-once"
+            exit 20
+        fi
+    fi
     if [[ -f "${VPSCTL_SYSTEM_ROOT}/fail-live-qdisc" && "$6" == "fq" ]]; then
         exit 20
     fi
@@ -964,11 +1017,173 @@ test_rich_qdisc_guard() {
     reset_bbr_effect_logs
     run_bbr --yes set --algorithm cubic --qdisc fq_codel --apply-live-qdisc
     test_assert_equal 10 "$RUN_STATUS" "root classifier guard"
+    test_assert_contains "$RUN_OUTPUT" "eth0" "guard error names interface"
+    test_assert_contains "$RUN_OUTPUT" "root filters present" "guard error includes specific reason"
+    test_assert_contains "$RUN_OUTPUT" "--apply-live-qdisc" "guard error mentions non-live option"
     test_assert_no_bbr_effects "root classifier guard"
     rm -f -- "${TEST_SYSTEM_ROOT}/tc-filters.json" "$original_path" "$sysctl_path" "$modules_path"
     printf 'cubic\n' >"${TEST_SYSTEM_ROOT}/proc/sys/net/ipv4/tcp_congestion_control"
     printf 'fq_codel\n' >"${TEST_SYSTEM_ROOT}/proc/sys/net/core/default_qdisc"
     printf 'fq_codel\n' >"${TEST_SYSTEM_ROOT}/tc-root-qdisc"
+}
+
+test_default_mq_live_qdisc() {
+    local original_path="${TEST_SYSTEM_ROOT}/var/lib/vpsctl/network/bbr/original.conf"
+    local sysctl_path="${TEST_SYSTEM_ROOT}/etc/sysctl.d/90-vpsctl-bbr.conf"
+    local modules_path="${TEST_SYSTEM_ROOT}/etc/modules-load.d/90-vpsctl-bbr.conf"
+    local tune_state="${TEST_SYSTEM_ROOT}/var/lib/vpsctl/network/tune/egress.json"
+
+    rm -f -- "$original_path" "$sysctl_path" "$modules_path" "${TEST_SYSTEM_ROOT}/tc-tree.json" "${TEST_SYSTEM_ROOT}/tc-filters.json" "${TEST_SYSTEM_ROOT}/tc-with-clsact"
+    printf 'cubic\n' >"${TEST_SYSTEM_ROOT}/proc/sys/net/ipv4/tcp_congestion_control"
+    printf 'fq_codel\n' >"${TEST_SYSTEM_ROOT}/proc/sys/net/core/default_qdisc"
+    printf 'mq\n' >"${TEST_SYSTEM_ROOT}/tc-root-qdisc"
+    printf '0:\n' >"${TEST_SYSTEM_ROOT}/tc-mq-handle"
+    printf 'fq_codel\n' >"${TEST_SYSTEM_ROOT}/tc-mq-leaf"
+    : >"${TEST_SYSTEM_ROOT}/tc-with-clsact"
+
+    run_bbr status
+    test_assert_equal 0 "$RUN_STATUS" "mq status exit code"
+    test_assert_contains "$RUN_OUTPUT" "mq (fq_codel)" "mq status shows leaf qdisc"
+
+    reset_bbr_effect_logs
+    run_bbr --dry-run --yes enable --apply-live-qdisc
+    test_assert_equal 0 "$RUN_STATUS" "mq dry-run enable exit code"
+    test_assert_contains "$RUN_OUTPUT" "mq (fq_codel) → mq (fq)" "mq dry-run summary"
+    test_assert_contains "$RUN_OUTPUT" "tc qdisc replace dev eth0 root mq" "mq dry-run tc command"
+    test_assert_no_bbr_effects "mq dry-run enable"
+
+    reset_bbr_effect_logs
+    run_bbr --yes enable --apply-live-qdisc
+    test_assert_bbr_applied bbr fq "mq live enable"
+    test_assert_contains "$(<"${TEST_SYSTEM_ROOT}/tc.log")" "qdisc replace dev eth0 root mq" "mq live enable uses root mq"
+    test_assert_equal mq "$(<"${TEST_SYSTEM_ROOT}/tc-root-qdisc")" "mq live enable keeps mq root"
+    test_assert_equal fq "$(<"${TEST_SYSTEM_ROOT}/tc-mq-leaf")" "mq live enable updates leaves to fq"
+    test_assert_contains "$(<"$original_path")" "live_qdisc=mq" "mq live enable records mq original"
+
+    run_bbr status
+    test_assert_equal 0 "$RUN_STATUS" "mq post-apply status exit code"
+    test_assert_contains "$RUN_OUTPUT" "mq (fq)" "mq post-apply status shows fq leaf"
+
+    reset_bbr_effect_logs
+    run_bbr --yes enable --apply-live-qdisc
+    test_assert_equal 0 "$RUN_STATUS" "mq repeated live enable exit code"
+    test_assert_contains "$RUN_OUTPUT" "无需重复应用" "mq repeated live enable no-op"
+    test_assert_no_bbr_effects "mq repeated live enable"
+
+    mkdir -p -- "${tune_state%/*}"
+    printf '{"schema_version":1,"interfaces":{"eth0":{"enabled":true}}}\n' >"$tune_state"
+    reset_bbr_effect_logs
+    run_bbr --yes enable --apply-live-qdisc
+    test_assert_equal 10 "$RUN_STATUS" "mq matching runtime still rejects tune ownership"
+    test_assert_contains "$RUN_OUTPUT" "owned by network tune" "mq matching runtime tune ownership diagnostic"
+    test_assert_no_bbr_effects "mq matching runtime tune ownership"
+    rm -f -- "$tune_state"
+
+    reset_bbr_effect_logs
+    run_bbr --yes restore
+    test_assert_equal 0 "$RUN_STATUS" "mq live restore exit code"
+    test_assert_equal cubic "$(<"${TEST_SYSTEM_ROOT}/proc/sys/net/ipv4/tcp_congestion_control")" "mq restored algorithm"
+    test_assert_equal fq_codel "$(<"${TEST_SYSTEM_ROOT}/proc/sys/net/core/default_qdisc")" "mq restored default qdisc"
+    test_assert_equal mq "$(<"${TEST_SYSTEM_ROOT}/tc-root-qdisc")" "mq restored root"
+    test_assert_equal fq_codel "$(<"${TEST_SYSTEM_ROOT}/tc-mq-leaf")" "mq restored leaves to fq_codel"
+
+    reset_bbr_effect_logs
+    run_bbr --yes restore
+    test_assert_equal 0 "$RUN_STATUS" "mq repeated restore exit code"
+    test_assert_contains "$RUN_OUTPUT" "已处于原始状态" "mq repeated restore idempotent"
+    test_assert_no_bbr_effects "mq repeated restore"
+
+    # Non-live apply followed by failed first-live apply must roll back both
+    # default_qdisc=fq and mq leaves=fq_codel accurately.
+    rm -f -- "$original_path" "$sysctl_path" "$modules_path"
+    run_bbr --yes enable
+    test_assert_equal 0 "$RUN_STATUS" "mq non-live enable before rollback test"
+    test_assert_equal fq_codel "$(<"${TEST_SYSTEM_ROOT}/tc-mq-leaf")" "mq non-live preserves fq_codel leaves"
+    : >"${TEST_SYSTEM_ROOT}/fail-live-mq-once"
+    run_bbr --yes set --algorithm bbr --qdisc fq --apply-live-qdisc
+    test_assert_equal 20 "$RUN_STATUS" "mq failed live apply exit code"
+    test_assert_contains "$RUN_OUTPUT" "变更失败，正在恢复" "mq failed live apply rollback warning"
+    test_assert_equal fq "$(<"${TEST_SYSTEM_ROOT}/proc/sys/net/core/default_qdisc")" "mq rollback preserves prior default_qdisc"
+    test_assert_equal fq_codel "$(<"${TEST_SYSTEM_ROOT}/tc-mq-leaf")" "mq rollback restores prior fq_codel leaves"
+
+    # Default mq with pfifo_fast leaves is also accepted and restored cleanly.
+    rm -f -- "$original_path" "$sysctl_path" "$modules_path"
+    printf 'cubic\n' >"${TEST_SYSTEM_ROOT}/proc/sys/net/ipv4/tcp_congestion_control"
+    printf 'pfifo_fast\n' >"${TEST_SYSTEM_ROOT}/proc/sys/net/core/default_qdisc"
+    printf '0:\n' >"${TEST_SYSTEM_ROOT}/tc-mq-handle"
+    printf 'pfifo_fast\n' >"${TEST_SYSTEM_ROOT}/tc-mq-leaf"
+    run_bbr --yes enable --apply-live-qdisc
+    test_assert_equal 0 "$RUN_STATUS" "mq pfifo_fast live enable exit code"
+    test_assert_equal fq "$(<"${TEST_SYSTEM_ROOT}/tc-mq-leaf")" "mq pfifo_fast updated to fq"
+    run_bbr --yes restore
+    test_assert_equal 0 "$RUN_STATUS" "mq pfifo_fast restore exit code"
+    test_assert_equal pfifo_fast "$(<"${TEST_SYSTEM_ROOT}/tc-mq-leaf")" "mq pfifo_fast leaves restored"
+
+    # Customized mq children (explicit handle, custom options, or mixed kinds) must still be rejected.
+    printf '[{"kind":"mq","handle":"60:","root":true,"options":{}},{"kind":"fq","handle":"61:","parent":"60:1","options":{"limit":10000,"flow_limit":100,"buckets":1024,"orphan_mask":1023,"quantum":3028,"initial_quantum":15140,"pacing":true,"low_rate_threshold":68750,"refill_delay":40000,"timer_slack":10000,"horizon":10000000,"horizon_drop":null,"bands":3,"priomap":[1,2,2,2,1,2,0,0,1,1,1,1,1,1,1,1],"weights":[589824,196608,65536]}}]\n' >"${TEST_SYSTEM_ROOT}/tc-tree.json"
+    reset_bbr_effect_logs
+    run_bbr --yes enable --apply-live-qdisc
+    test_assert_equal 10 "$RUN_STATUS" "mq custom child handle rejected"
+    test_assert_contains "$RUN_OUTPUT" "customized mq child handle" "mq custom child handle diagnostic"
+    test_assert_no_bbr_effects "mq custom child handle"
+
+    printf '[{"kind":"mq","handle":"0:","root":true,"options":{}},{"kind":"fq_codel","handle":"0:","parent":":1","options":{"limit":10240,"flows":1024,"quantum":1514,"target":4999,"interval":99999,"memory_limit":33554432,"ecn":false,"drop_batch":64}}]\n' >"${TEST_SYSTEM_ROOT}/tc-tree.json"
+    reset_bbr_effect_logs
+    run_bbr --yes enable --apply-live-qdisc
+    test_assert_equal 10 "$RUN_STATUS" "mq custom child option rejected"
+    test_assert_contains "$RUN_OUTPUT" "custom noecn queue" "mq custom child option diagnostic"
+    test_assert_no_bbr_effects "mq custom child option"
+
+    printf '[{"kind":"mq","handle":"0:","root":true,"options":{}},{"kind":"fq","handle":"0:","parent":":1","options":{}},{"kind":"fq_codel","handle":"0:","parent":":2","options":{}}]\n' >"${TEST_SYSTEM_ROOT}/tc-tree.json"
+    reset_bbr_effect_logs
+    run_bbr --yes enable --apply-live-qdisc
+    test_assert_equal 10 "$RUN_STATUS" "mq mixed child kinds rejected"
+    test_assert_contains "$RUN_OUTPUT" "mixed mq child queues" "mq mixed child kinds diagnostic"
+    test_assert_no_bbr_effects "mq mixed child kinds"
+    rm -f -- "${TEST_SYSTEM_ROOT}/tc-tree.json"
+
+    mkdir -p -- "${tune_state%/*}"
+    printf '{"schema_version":1,"interfaces":{"eth0":{"enabled":true}}}\n' >"$tune_state"
+    reset_bbr_effect_logs
+    run_bbr --yes enable --apply-live-qdisc
+    test_assert_equal 10 "$RUN_STATUS" "mq owned by tune rejected"
+    test_assert_contains "$RUN_OUTPUT" "owned by network tune" "mq owned by tune diagnostic"
+    test_assert_no_bbr_effects "mq owned by tune"
+    rm -f -- "$tune_state"
+
+    rm -f -- "$original_path" "$sysctl_path" "$modules_path" "${TEST_SYSTEM_ROOT}/tc-mq-handle" "${TEST_SYSTEM_ROOT}/tc-mq-leaf" "${TEST_SYSTEM_ROOT}/tc-with-clsact"
+    printf 'cubic\n' >"${TEST_SYSTEM_ROOT}/proc/sys/net/ipv4/tcp_congestion_control"
+    printf 'fq_codel\n' >"${TEST_SYSTEM_ROOT}/proc/sys/net/core/default_qdisc"
+    printf 'fq_codel\n' >"${TEST_SYSTEM_ROOT}/tc-root-qdisc"
+}
+
+test_bbr_module_status_states() {
+    local available_path="${TEST_SYSTEM_ROOT}/proc/sys/net/ipv4/tcp_available_congestion_control"
+    local modules_dep="${TEST_SYSTEM_ROOT}/lib/modules/modules.dep"
+
+    printf 'reno cubic\n' >"$available_path"
+    rm -f -- "$modules_dep"
+    run_bbr status
+    test_assert_equal 0 "$RUN_STATUS" "unavailable module status exit code"
+    test_assert_contains "$RUN_OUTPUT" "不可用" "missing tcp_bbr module reported unavailable"
+
+    mkdir -p -- "${modules_dep%/*}"
+    printf 'kernel/net/ipv4/tcp_bbr.ko.xz:\n' >"$modules_dep"
+    run_bbr status
+    test_assert_equal 0 "$RUN_STATUS" "loadable unloaded module status exit code"
+    test_assert_contains "$RUN_OUTPUT" "未加载（可用）" "loadable unloaded tcp_bbr module status"
+
+    local snapshot
+    snapshot="$(
+        # shellcheck source=../../commands/network/bbr.sh
+        source "$TEST_BBR"
+        vps_cmd_init network-bbr "$BBR_PROJECT_ROOT"
+        bbr_menu_snapshot
+    )"
+    test_assert_contains "$snapshot" "模块 未加载（可用）" "menu snapshot shows unloaded loadable module"
+
+    rm -f -- "$modules_dep"
+    printf 'reno cubic bbr\n' >"$available_path"
 }
 
 test_status_and_arguments
@@ -984,5 +1199,7 @@ test_original_state_validation
 test_repeated_apply
 test_quantized_default_live_qdisc
 test_rich_qdisc_guard
+test_default_mq_live_qdisc
+test_bbr_module_status_states
 test_persistence_and_restore
 printf 'PASS: network bbr tests\n'

@@ -48,7 +48,7 @@ bash bin/vpsctl network bbr set --algorithm bbr --qdisc fq
 bash bin/vpsctl network bbr restore
 ```
 
-命令只使用当前内核已经提供的拥塞控制能力，不下载、升级或替换内核。`enable` 默认选择 `bbr`/`fq`；指定算法和队列规则前必须验证其可用性。算法与默认 qdisc 会同时写入运行时 sysctl 和持久化片段；只有 `--apply-live-qdisc` 才会进一步替换当前默认网卡的 root qdisc，因此计划和确认信息必须单独标明该影响。
+命令只使用当前内核已经提供的拥塞控制能力，不下载、升级或替换内核。`enable` 默认选择 `bbr`/`fq`；指定算法和队列规则前必须验证其可用性。算法与默认 qdisc 会同时写入运行时 sysctl 和持久化片段；只有 `--apply-live-qdisc` 才会进一步替换当前默认网卡的 root qdisc，因此计划和确认信息必须单独标明该影响。若默认网卡使用未自定义的多队列默认 `mq`（全部内建子队列为默认参数且无外部 root filter、未由 `network tune` 托管），`--apply-live-qdisc` 在更新 `net.core.default_qdisc` 后会重建 `root mq`，使各发送队列切至目标默认 qdisc 同时保持多队列结构；包含自定义参数/子队列、外部 root filter 或由 `network tune` 托管的队列仍会安全拒绝。
 
 菜单先收集算法、默认 qdisc 和是否立即应用的选择，默认不立即替换网卡 root qdisc。命令在锁内检查路径、原始记录和当前状态；需要变更时，先读取事务快照，再用一份摘要列明前后值、持久化文件、未受管文件的备份覆盖，以及 live qdisc 的网卡和网络风险，只确认一次。`--yes` 可授权这次完整变更；备份、模块加载和配置写入均在确认后执行。取消或输入中断会释放锁并保留原有 BBR 状态；确认期间出现摘要未包含的未受管文件时拒绝覆盖。
 

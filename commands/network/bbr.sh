@@ -35,6 +35,10 @@ BBR_TX_ORIGINAL_B64=""
 BBR_TX_LIVE_QDISC_CAPTURED=0
 BBR_TX_LIVE_INTERFACE=""
 BBR_TX_LIVE_QDISC=""
+BBR_TX_LIVE_LEAF_QDISC=""
+BBR_LIVE_INSPECTED_ROOT=""
+BBR_LIVE_INSPECTED_LEAF=""
+BBR_LIVE_INSPECTED_ERROR=""
 BBR_ORIGINAL_LOADED=0
 BBR_ORIGINAL_VERSION=""
 BBR_ORIGINAL_LIVE_PRESENT=0
@@ -259,9 +263,44 @@ bbr_stop_after_dependency_plan() {
     vps_cmd_info "依赖仅完成安装计划；请安装依赖后重新运行以查看完整计划"
 }
 
+bbr_module_loadable() {
+    local release modules_dep
+
+    if [[ "${VPSCTL_TESTING:-0}" == "1" ]]; then
+        modules_dep="$(vps_cmd_system_path /lib/modules/modules.dep 2>/dev/null || true)"
+        [[ -r "$modules_dep" ]] || return 1
+        grep -Eq '(^|/)tcp_bbr\.ko(\.[^[:space:]:]+)?:' "$modules_dep"
+        return $?
+    fi
+    if command -v modinfo >/dev/null 2>&1; then
+        modinfo tcp_bbr >/dev/null 2>&1
+        return $?
+    fi
+    release="$(uname -r 2>/dev/null || true)"
+    [[ -n "$release" ]] || return 1
+    modules_dep="/lib/modules/${release}/modules.dep"
+    [[ -r "$modules_dep" ]] || return 1
+    grep -Eq '(^|/)tcp_bbr\.ko(\.[^[:space:]:]+)?:' "$modules_dep"
+}
+
+bbr_module_state_label() {
+    local mapped
+
+    mapped="$(vps_cmd_system_path /sys/module/tcp_bbr 2>/dev/null || true)"
+    if [[ -n "$mapped" && -d "$mapped" ]]; then
+        printf '已加载\n'
+    elif bbr_algorithm_available bbr 2>/dev/null; then
+        printf '可用\n'
+    elif bbr_module_loadable 2>/dev/null; then
+        printf '未加载（可用）\n'
+    else
+        printf '不可用\n'
+    fi
+}
+
 bbr_status() {
     local algorithm algorithm_style qdisc qdisc_style available available_style
-    local module_state module_style interface interface_style root_qdisc root_style
+    local module_state module_style interface interface_style root_qdisc root_style mq_leaf=""
 
     algorithm="$(bbr_current_algorithm 2>/dev/null || printf '未知')"
     qdisc="$(bbr_current_qdisc 2>/dev/null || printf '未知')"
@@ -273,16 +312,12 @@ bbr_status() {
     [[ "$qdisc" != "未知" ]] || qdisc_style="error"
     [[ "$available" != "未知" ]] || available_style="warning"
 
-    if [[ -d "$(vps_cmd_system_path /sys/module/tcp_bbr)" ]]; then
-        module_state="已加载"
-        module_style="success"
-    elif bbr_algorithm_available bbr; then
-        module_state="可用"
-        module_style="info"
-    else
-        module_state="不可用"
-        module_style="warning"
-    fi
+    module_state="$(bbr_module_state_label)"
+    case "$module_state" in
+        已加载) module_style="success" ;;
+        可用 | 未加载（可用）) module_style="info" ;;
+        *) module_style="warning" ;;
+    esac
     interface="$(bbr_default_interface 2>/dev/null || printf '不可用')"
     interface_style="info"
     [[ "$interface" != "不可用" ]] || interface_style="warning"
@@ -290,6 +325,10 @@ bbr_status() {
     root_style="warning"
     if [[ "$interface" != "不可用" ]] && command -v tc >/dev/null 2>&1; then
         root_qdisc="$(bbr_interface_root_qdisc "$interface" 2>/dev/null || printf '不可用')"
+        if [[ "$root_qdisc" == "mq" ]]; then
+            mq_leaf="$(bbr_interface_mq_leaf_qdisc "$interface" 2>/dev/null || true)"
+            [[ -z "$mq_leaf" ]] || root_qdisc="mq (${mq_leaf})"
+        fi
         [[ "$root_qdisc" == "不可用" ]] || root_style="emphasis"
     fi
 
@@ -462,6 +501,7 @@ bbr_begin_transaction() {
     BBR_TX_LIVE_QDISC_CAPTURED=0
     BBR_TX_LIVE_INTERFACE=""
     BBR_TX_LIVE_QDISC=""
+    BBR_TX_LIVE_LEAF_QDISC=""
     BBR_TX_ALGORITHM="$(bbr_current_algorithm)" || {
         vps_cmd_error "无法读取当前 TCP 拥塞控制算法"
         return 3
@@ -495,10 +535,17 @@ bbr_rollback() {
     vps_cmd_run sysctl -w "net.ipv4.tcp_congestion_control=${BBR_TX_ALGORITHM}" >/dev/null || failed=1
     vps_cmd_run sysctl -w "net.core.default_qdisc=${BBR_TX_QDISC}" >/dev/null || failed=1
     if [[ "$BBR_TX_LIVE_QDISC_CAPTURED" == "1" ]]; then
-        vps_cmd_run tc qdisc replace dev "$BBR_TX_LIVE_INTERFACE" root "$BBR_TX_LIVE_QDISC" || failed=1
+        if [[ "$BBR_TX_LIVE_QDISC" == "mq" && -n "$BBR_TX_LIVE_LEAF_QDISC" && "$BBR_TX_LIVE_LEAF_QDISC" != "$BBR_TX_QDISC" ]]; then
+            vps_cmd_run sysctl -w "net.core.default_qdisc=${BBR_TX_LIVE_LEAF_QDISC}" >/dev/null || failed=1
+            vps_cmd_run tc qdisc replace dev "$BBR_TX_LIVE_INTERFACE" root mq || failed=1
+            vps_cmd_run sysctl -w "net.core.default_qdisc=${BBR_TX_QDISC}" >/dev/null || failed=1
+        else
+            vps_cmd_run tc qdisc replace dev "$BBR_TX_LIVE_INTERFACE" root "$BBR_TX_LIVE_QDISC" || failed=1
+        fi
     fi
     BBR_TX_ACTIVE=0
     BBR_TX_ROLLBACK_NEEDED=0
+    BBR_TX_LIVE_LEAF_QDISC=""
     ((failed == 0))
 }
 
@@ -702,7 +749,13 @@ bbr_live_matches_saved_original() {
     command -v ip >/dev/null 2>&1 && command -v tc >/dev/null 2>&1 || return 1
     ip link show dev "$BBR_ORIGINAL_LIVE_INTERFACE" >/dev/null 2>&1 || return 1
     current_qdisc="$(bbr_interface_root_qdisc "$BBR_ORIGINAL_LIVE_INTERFACE")" || return 1
-    [[ "$current_qdisc" == "$BBR_ORIGINAL_LIVE_QDISC" ]]
+    [[ "$current_qdisc" == "$BBR_ORIGINAL_LIVE_QDISC" ]] || return 1
+    bbr_inspect_live_qdisc "$BBR_ORIGINAL_LIVE_INTERFACE" || return 1
+    [[ "$BBR_LIVE_INSPECTED_ROOT" == "$BBR_ORIGINAL_LIVE_QDISC" ]] || return 1
+    if [[ "$BBR_ORIGINAL_LIVE_QDISC" == "mq" ]]; then
+        [[ "$BBR_LIVE_INSPECTED_LEAF" == "$BBR_ORIGINAL_QDISC" ]] || return 1
+    fi
+    return 0
 }
 
 bbr_load_algorithm_module() {
@@ -791,7 +844,12 @@ bbr_requested_state_matches() {
         [[ "$BBR_ORIGINAL_LIVE_PRESENT" == "1" ]] || return 1
         interface="$(bbr_default_interface)" || return 1
         live_qdisc="$(bbr_interface_root_qdisc "$interface")" || return 1
-        [[ "$live_qdisc" == "$qdisc" ]] || return 1
+        bbr_inspect_live_qdisc "$interface" || return 1
+        if [[ "$BBR_LIVE_INSPECTED_ROOT" == "mq" ]]; then
+            [[ "$live_qdisc" == "mq" && "$BBR_LIVE_INSPECTED_LEAF" == "$qdisc" ]] || return 1
+        else
+            [[ "$live_qdisc" == "$qdisc" && "$BBR_LIVE_INSPECTED_ROOT" == "$qdisc" ]] || return 1
+        fi
     fi
     return 0
 }
@@ -884,6 +942,72 @@ bbr_interface_root_qdisc() {
     return 1
 }
 
+bbr_interface_mq_leaf_qdisc() {
+    local interface="$1"
+    local output line token previous qdisc_name handle parent_value is_root
+    local root_qdisc="" root_handle="" parent_prefix="" leaf_qdisc=""
+    local -a tokens=()
+
+    output="$(tc qdisc show dev "$interface" 2>/dev/null)" || return 1
+    while IFS= read -r line; do
+        previous=""
+        qdisc_name=""
+        handle=""
+        is_root=0
+        IFS=' ' read -r -a tokens <<<"$line"
+        for token in "${tokens[@]}"; do
+            if [[ "$previous" == "qdisc" ]]; then
+                qdisc_name="$token"
+            elif [[ -n "$qdisc_name" && -z "$handle" ]]; then
+                handle="$token"
+            fi
+            [[ "$token" == "root" ]] && is_root=1
+            previous="$token"
+        done
+        if ((is_root)) && [[ -n "$qdisc_name" ]]; then
+            root_qdisc="$qdisc_name"
+            root_handle="$handle"
+            break
+        fi
+    done <<<"$output"
+
+    [[ "$root_qdisc" == "mq" && "$root_handle" =~ ^[0-9a-fA-F]{1,4}:$ ]] || return 1
+    if [[ "$root_handle" == "0:" ]]; then
+        parent_prefix=":"
+    else
+        parent_prefix="$root_handle"
+    fi
+
+    while IFS= read -r line; do
+        previous=""
+        qdisc_name=""
+        parent_value=""
+        is_root=0
+        IFS=' ' read -r -a tokens <<<"$line"
+        for token in "${tokens[@]}"; do
+            [[ "$previous" == "qdisc" ]] && qdisc_name="$token"
+            [[ "$previous" == "parent" ]] && parent_value="$token"
+            [[ "$token" == "root" ]] && is_root=1
+            previous="$token"
+        done
+        ((is_root)) && continue
+        [[ -n "$qdisc_name" && "$qdisc_name" != "ingress" && "$qdisc_name" != "clsact" ]] || continue
+        [[ "$parent_value" == ffff:* ]] && continue
+        if [[ "$parent_value" == "${parent_prefix}"* ]] && [[ "${parent_value#"$parent_prefix"}" =~ ^[0-9a-fA-F]+$ ]]; then
+            if [[ -z "$leaf_qdisc" ]]; then
+                leaf_qdisc="$qdisc_name"
+            elif [[ "$leaf_qdisc" != "$qdisc_name" ]]; then
+                return 1
+            fi
+        else
+            return 1
+        fi
+    done <<<"$output"
+
+    [[ -n "$leaf_qdisc" ]] || return 1
+    printf '%s\n' "$leaf_qdisc"
+}
+
 bbr_capture_live_qdisc() {
     command -v tc >/dev/null 2>&1 || {
         vps_cmd_error "--apply-live-qdisc 需要 tc"
@@ -902,31 +1026,79 @@ bbr_capture_live_qdisc() {
         return 3
     }
     bbr_guard_live_qdisc "$BBR_TX_LIVE_INTERFACE" || return $?
+    BBR_TX_LIVE_LEAF_QDISC="$BBR_LIVE_INSPECTED_LEAF"
     BBR_TX_LIVE_QDISC_CAPTURED=1
 }
 
 # The historical BBR snapshot stores only a qdisc type. It cannot recover
-# custom options, children, or root classifiers, so those belong to tune.
-bbr_guard_live_qdisc() {
+# custom options, non-default children, or root classifiers, so those belong to
+# tune. Kernel-default mq with uniform intrinsic default leaves is allowed and
+# refreshed in place via root mq after updating default_qdisc.
+bbr_inspect_live_qdisc() {
     local interface="$1" state_path tree filters parent_filters='[]' handle
+    local inspect_output="" inspect_tag="" inspect_val1="" inspect_val2="" status=0
+
+    BBR_LIVE_INSPECTED_ROOT=""
+    BBR_LIVE_INSPECTED_LEAF=""
+    BBR_LIVE_INSPECTED_ERROR=""
+
     command -v python3 >/dev/null 2>&1 || {
-        vps_cmd_error "保护完整 live qdisc 需要 python3；普通非 live BBR 设置不受影响"
+        BBR_LIVE_INSPECTED_ERROR="missing python3"
         return 3
     }
     state_path="$(vps_cmd_system_path /var/lib/vpsctl/network/tune/egress.json)" || return $?
-    vps_cmd_require_no_symlink_components "$state_path" || return $?
+    if ! vps_cmd_require_no_symlink_components "$state_path" 2>/dev/null; then
+        status=$?
+        BBR_LIVE_INSPECTED_ERROR="symlink:${state_path}"
+        return "$status"
+    fi
     tree="$(tc -j qdisc show dev "$interface")" || return 20
     filters="$(tc -j filter show dev "$interface" root)" || return 20
-    handle="$(python3 -c 'import json,sys; print(next((q.get("handle", "0:") for q in json.loads(sys.argv[1]) if q.get("root")), "0:"))' "$tree")" || return 20
-    if [[ "$handle" != "0:" ]]; then
+    handle="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(next((q.get("handle", "0:") for q in d if isinstance(q, dict) and q.get("root")), "0:") if isinstance(d, list) else "0:")' "$tree" 2>/dev/null)" || return 20
+    if [[ -n "$handle" && "$handle" != "0:" ]]; then
         parent_filters="$(tc -j filter show dev "$interface" parent "$handle")" || return 20
     fi
-    if ! python3 - "$interface" "$state_path" "$tree" "$filters" "$parent_filters" "$(vps_cmd_system_path "/sys/class/net/${interface}/mtu")" <<'PY'
+    if inspect_output="$(python3 - "$interface" "$state_path" "$tree" "$filters" "$parent_filters" "$(vps_cmd_system_path "/sys/class/net/${interface}/mtu")" <<'PY'
 import json
 import pathlib
+import re
 import sys
 
-iface, state_path, tree_text, filters, parent_filters, mtu_path = sys.argv[1:]
+iface, state_path, tree_text, filters_text, parent_filters_text, mtu_path = sys.argv[1:]
+
+HANDLE_RE = re.compile(r"^[0-9a-fA-F]{1,4}:$")
+CHILD_PARENT_RE = re.compile(r"^([0-9a-fA-F]{0,4}):([0-9a-fA-F]{1,4})$")
+
+
+def validate_default_qdisc(node, defaults, allow_pfifo_fast=False):
+    kind = node.get("kind")
+    allowed = dict(defaults)
+    if allow_pfifo_fast:
+        allowed["pfifo_fast"] = {
+            "bands": 3,
+            "priomap": [1, 2, 2, 2, 1, 2, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1],
+        }
+    if kind not in allowed:
+        raise ValueError("unsupported queue kind: " + str(kind))
+    expected = allowed[kind]
+    options = node.get("options", {})
+    if not isinstance(options, dict):
+        raise ValueError("invalid queue options")
+    if options and kind == "fq_codel" and not options.get("ecn", False):
+        raise ValueError("custom noecn queue")
+    if options and kind == "fq" and "low_rate_threshold" not in options:
+        raise ValueError("custom zero low_rate_threshold")
+    for raw_key, value in options.items():
+        key = raw_key.strip()
+        if kind == "fq_codel" and key in ("target", "interval"):
+            # CoDel stores 1024 ns ticks and floors its integer-us dump.
+            target = expected[key]
+            if value in (target, target * 1000 // 1024 * 1024 // 1000):
+                continue
+        if key not in expected or expected[key] != value:
+            raise ValueError("custom queue option: " + key)
+
+
 try:
     path = pathlib.Path(state_path)
     if path.exists():
@@ -936,10 +1108,21 @@ try:
         record = state["interfaces"].get(iface)
         if record and record.get("enabled", True):
             raise ValueError("owned by network tune")
-    tree = [q for q in json.loads(tree_text) if q.get("kind") not in ("ingress", "clsact")]
-    if len(tree) != 1 or not tree[0].get("root") or json.loads(filters) or json.loads(parent_filters):
-        raise ValueError("queue tree or root filters")
-    root = tree[0]
+
+    if json.loads(filters_text) or json.loads(parent_filters_text):
+        raise ValueError("root filters present")
+
+    tree = [
+        q for q in json.loads(tree_text)
+        if q.get("kind") not in ("ingress", "clsact")
+        and not str(q.get("parent", "")).startswith("ffff:")
+    ]
+    roots = [q for q in tree if q.get("root")]
+    if len(roots) != 1:
+        raise ValueError("missing or ambiguous root qdisc")
+    root = roots[0]
+    children = [q for q in tree if not q.get("root")]
+
     mtu = int(pathlib.Path(mtu_path).read_text()) if pathlib.Path(mtu_path).exists() else 1500
     defaults = {
         "noqueue": {},
@@ -954,31 +1137,88 @@ try:
                      "target": 5000, "interval": 100000, "memory_limit": 33554432,
                      "ecn": True, "drop_batch": 64},
     }
-    if root.get("kind") not in defaults:
-        raise ValueError("unsupported queue kind")
-    expected = defaults[root["kind"]]
-    options = root.get("options", {})
-    if options and root["kind"] == "fq_codel" and not options.get("ecn", False):
-        raise ValueError("custom noecn queue")
-    if options and root["kind"] == "fq" and "low_rate_threshold" not in options:
-        raise ValueError("custom zero low_rate_threshold")
-    for key, value in options.items():
-        key = key.strip()
-        if root["kind"] == "fq_codel" and key in ("target", "interval"):
-            # CoDel stores 1024 ns ticks and floors its integer-us dump.
-            target = expected[key]
-            if value in (target, target * 1000 // 1024 * 1024 // 1000):
-                continue
-        if key not in expected or expected[key] != value:
-            raise ValueError("custom queue option: " + key)
+
+    if root.get("kind") == "mq":
+        root_handle = str(root.get("handle", ""))
+        if not HANDLE_RE.fullmatch(root_handle):
+            raise ValueError("invalid mq root handle")
+        root_options = root.get("options", {})
+        if not isinstance(root_options, dict) or root_options:
+            raise ValueError("custom mq root options")
+        if not children:
+            raise ValueError("mq missing default child queues")
+        expected_major = "" if root_handle == "0:" else root_handle[:-1].lower()
+        seen_minors = set()
+        leaf_kinds = set()
+        for child in children:
+            parent = str(child.get("parent", ""))
+            match = CHILD_PARENT_RE.fullmatch(parent)
+            if not match or match.group(1).lower() != expected_major:
+                raise ValueError("non-direct mq child queue")
+            minor = int(match.group(2), 16)
+            if minor <= 0 or minor in seen_minors:
+                raise ValueError("invalid mq child parent: " + parent)
+            seen_minors.add(minor)
+            if str(child.get("handle", "")) != "0:":
+                raise ValueError("customized mq child handle: " + str(child.get("handle", "")))
+            if child.get("kind") == "noqueue":
+                raise ValueError("unsupported mq child kind: noqueue")
+            validate_default_qdisc(child, defaults, allow_pfifo_fast=True)
+            leaf_kinds.add(child["kind"])
+        if len(leaf_kinds) != 1:
+            raise ValueError("mixed mq child queues: " + ",".join(sorted(leaf_kinds)))
+        print(f"ok\tmq\t{next(iter(leaf_kinds))}")
+    else:
+        if children:
+            kinds = ",".join(str(q.get("kind", "unknown")) for q in tree)
+            raise ValueError("queue tree with child qdiscs: " + kinds)
+        validate_default_qdisc(root, defaults, allow_pfifo_fast=False)
+        print(f"ok\t{root['kind']}\t")
 except (ValueError, TypeError, KeyError, OSError) as exc:
-    print(str(exc), file=sys.stderr)
+    reason = str(exc).replace("\t", " ").replace("\r", " ").replace("\n", " ")
+    print(f"err\t{reason}")
     sys.exit(1)
 PY
-    then
-        vps_cmd_error "拒绝覆盖受管或包含自定义参数/子队列的 live qdisc；请使用 network tune 管理完整队列"
+    )"; then
+        IFS=$'\t' read -r inspect_tag inspect_val1 inspect_val2 <<<"$inspect_output"
+        [[ "$inspect_tag" == "ok" && -n "$inspect_val1" ]] || return 20
+        BBR_LIVE_INSPECTED_ROOT="$inspect_val1"
+        BBR_LIVE_INSPECTED_LEAF="$inspect_val2"
+        return 0
+    else
+        IFS=$'\t' read -r inspect_tag inspect_val1 <<<"$inspect_output"
+        if [[ "$inspect_tag" == "err" ]]; then
+            BBR_LIVE_INSPECTED_ERROR="$inspect_val1"
+        fi
         return 10
     fi
+}
+
+bbr_guard_live_qdisc() {
+    local interface="$1" status=0
+
+    if bbr_inspect_live_qdisc "$interface"; then
+        return 0
+    else
+        status=$?
+    fi
+    if [[ "$status" == "3" && "$BBR_LIVE_INSPECTED_ERROR" == "missing python3" ]]; then
+        vps_cmd_error "保护完整 live qdisc 需要 python3；普通非 live BBR 设置不受影响"
+        return 3
+    fi
+    if [[ "$BBR_LIVE_INSPECTED_ERROR" == symlink:* ]]; then
+        vps_cmd_error "系统路径包含符号链接，拒绝继续：$(bbr_logical_path "${BBR_LIVE_INSPECTED_ERROR#symlink:}")"
+        return "$status"
+    fi
+    if [[ "$status" == "10" ]]; then
+        if [[ -n "$BBR_LIVE_INSPECTED_ERROR" ]]; then
+            vps_cmd_error "拒绝覆盖网卡 ${interface} 上受管或包含自定义参数/子队列的 live qdisc（${BBR_LIVE_INSPECTED_ERROR}）；请使用 network tune 管理完整队列，或省略 --apply-live-qdisc 仅修改默认值"
+        else
+            vps_cmd_error "拒绝覆盖网卡 ${interface} 上受管或包含自定义参数/子队列的 live qdisc；请使用 network tune 管理完整队列，或省略 --apply-live-qdisc 仅修改默认值"
+        fi
+        return 10
+    fi
+    return "$status"
 }
 
 bbr_apply_live_qdisc() {
@@ -988,7 +1228,11 @@ bbr_apply_live_qdisc() {
         vps_cmd_error "替换前未记录 live qdisc 状态"
         return 70
     }
-    vps_cmd_run tc qdisc replace dev "$BBR_TX_LIVE_INTERFACE" root "$qdisc"
+    if [[ "$BBR_TX_LIVE_QDISC" == "mq" ]]; then
+        vps_cmd_run tc qdisc replace dev "$BBR_TX_LIVE_INTERFACE" root mq
+    else
+        vps_cmd_run tc qdisc replace dev "$BBR_TX_LIVE_INTERFACE" root "$qdisc"
+    fi
 }
 
 bbr_restore_saved_live_qdisc() {
@@ -1025,8 +1269,13 @@ bbr_confirm_apply() {
         printf '  备份目录：/var/lib/vpsctl/backups/network/bbr/\n' >&2
     fi
     if [[ "$BBR_APPLY_LIVE_QDISC" == "1" ]]; then
-        printf '  网卡 %s 的 root qdisc：%s → %s（立即应用）\n' \
-            "$BBR_TX_LIVE_INTERFACE" "$BBR_TX_LIVE_QDISC" "$qdisc" >&2
+        if [[ "$BBR_TX_LIVE_QDISC" == "mq" ]]; then
+            printf '  网卡 %s 的 root qdisc：mq (%s) → mq (%s)（重建多队列默认子队列，立即应用）\n' \
+                "$BBR_TX_LIVE_INTERFACE" "${BBR_TX_LIVE_LEAF_QDISC:-未知}" "$qdisc" >&2
+        else
+            printf '  网卡 %s 的 root qdisc：%s → %s（立即应用）\n' \
+                "$BBR_TX_LIVE_INTERFACE" "$BBR_TX_LIVE_QDISC" "$qdisc" >&2
+        fi
         vps_cmd_warning "立即替换 root qdisc 可能造成短暂网络波动或连接中断。"
     else
         printf '  当前网卡的 root qdisc 保持不变。\n' >&2
@@ -1275,18 +1524,13 @@ bbr_prompt_live_qdisc() {
 }
 
 bbr_menu_snapshot() {
-    local algorithm="未知" qdisc="未知" module="不可用" mapped=""
+    local algorithm="未知" qdisc="未知" module="不可用"
 
     algorithm="$(bbr_current_algorithm 2>/dev/null || true)"
     [[ -n "$algorithm" ]] || algorithm="未知"
     qdisc="$(bbr_current_qdisc 2>/dev/null || true)"
     [[ -n "$qdisc" ]] || qdisc="未知"
-    mapped="$(vps_cmd_system_path /sys/module/tcp_bbr 2>/dev/null || true)"
-    if [[ -n "$mapped" && -d "$mapped" ]]; then
-        module="已加载"
-    elif bbr_algorithm_available bbr 2>/dev/null; then
-        module="可用"
-    fi
+    module="$(bbr_module_state_label 2>/dev/null || printf '不可用')"
     printf '当前  %s  ·  qdisc %s  ·  模块 %s' "$algorithm" "$qdisc" "$module"
 }
 
