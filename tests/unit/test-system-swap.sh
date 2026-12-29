@@ -262,7 +262,16 @@ systemctl() {
             fi
             ;;
         is-system-running) printf 'running\n' ;;
-        list-units | list-unit-files) if [[ -n "$MOCK_UNIT" ]]; then printf '%s loaded active active\n' "$MOCK_UNIT"; fi ;;
+        list-units | list-unit-files)
+            [[ "$MOCK_FAIL" != "$1" ]] || return 1
+            if [[ " $* " == *' --type=swap '* ]]; then
+                [[ "$MOCK_UNIT" == *.swap ]] || return 1
+                printf '%s loaded active active\n' "$MOCK_UNIT"
+                return 0
+            fi
+            printf 'systemd-journald.service static\n'
+            if [[ -n "$MOCK_UNIT" ]]; then printf '%s loaded active active\n' "$MOCK_UNIT"; fi
+            ;;
         show)
             if [[ "${2:-}" == swap.target ]]; then
                 if [[ "$MOCK_TARGET_MASK" == 1 ]]; then printf 'LoadState=masked\nUnitFileState=masked\n'; else printf 'LoadState=loaded\nUnitFileState=static\n'; fi
@@ -455,6 +464,38 @@ test_set_order_and_idempotence() {
     equal "$active" "$(cat "$VPSCTL_SYSTEM_ROOT/active")" 'same size retains active file'
     [[ ! -s "$VPSCTL_SYSTEM_ROOT/events" ]] || fail 'same owned size repeated transaction'
     printf 'PASS: swap replacement ordering and idempotence\n'
+}
+
+test_zero_swap_systemd() {
+    local active
+    new_case
+    invoke --dry-run set --size auto
+    equal 0 "$STATUS" "zero-swap systemd dry-run ($OUTPUT)"
+    [[ ! -s "$VPSCTL_SYSTEM_ROOT/events" ]] || fail 'zero-swap dry-run executed mutation'
+    invoke set --size 128M
+    equal 0 "$STATUS" "zero-swap systemd set ($OUTPUT)"
+    active="$(cat "$VPSCTL_SYSTEM_ROOT/active")"
+    equal 1 "$(wc -l <"$VPSCTL_SYSTEM_ROOT/active" | tr -d ' ')" 'zero-swap set created one active swap'
+    contains "$active" ' file 134213632 ' 'zero-swap set usable size'
+    contains "$(cat "$VPSCTL_SYSTEM_ROOT/etc/fstab")" 'UUID=root / ext4 defaults 0 1' 'zero-swap set retained fstab'
+    invoke disable
+    equal 0 "$STATUS" "zero-swap systemd disable ($OUTPUT)"
+    [[ ! -s "$VPSCTL_SYSTEM_ROOT/active" ]] || fail 'disable left swap active'
+    invoke disable
+    equal 0 "$STATUS" "repeated zero-swap systemd disable ($OUTPUT)"
+    new_case
+    MOCK_FAIL=list-unit-files
+    invoke set --size 128M
+    equal 3 "$STATUS" "list-unit-files failure rejected ($OUTPUT)"
+    contains "$OUTPUT" '无法查询 systemd 单元文件列表' 'list-unit-files failure explains error'
+    [[ ! -s "$VPSCTL_SYSTEM_ROOT/events" ]] || fail 'list-unit-files failure mutated system'
+    new_case
+    MOCK_FAIL=list-units
+    invoke set --size 128M
+    equal 3 "$STATUS" "list-units failure rejected ($OUTPUT)"
+    contains "$OUTPUT" '无法查询 systemd 单元状态' 'list-units failure explains error'
+    [[ ! -s "$VPSCTL_SYSTEM_ROOT/events" ]] || fail 'list-units failure mutated system'
+    printf 'PASS: swap zero-swap systemd handling and systemctl query errors\n'
 }
 
 test_failures_restore_old() {
@@ -735,6 +776,7 @@ case "${1:-all}" in
     menu) test_menu_and_platform_gates ;;
     transaction)
         test_set_order_and_idempotence
+        test_zero_swap_systemd
         test_failures_restore_old
         test_insufficient_resources
         test_partial_cleanup
@@ -748,6 +790,7 @@ case "${1:-all}" in
         test_read_only_and_args
         test_dry_run_permissions_dependencies
         test_set_order_and_idempotence
+        test_zero_swap_systemd
         test_failures_restore_old
         test_insufficient_resources
         test_partial_cleanup

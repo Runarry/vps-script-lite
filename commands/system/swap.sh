@@ -393,7 +393,10 @@ swap_check_managers() {
     local -A units=() generated=() aliases=()
     if [[ "$SWAP_INIT" == systemd ]]; then
         swap_target_available || return $?
-        output="$(systemctl list-unit-files --type=service --no-legend --no-pager)" || return 3
+        output="$(systemctl list-unit-files --no-legend --no-pager)" || {
+            vps_cmd_error '无法查询 systemd 单元文件列表'
+            return 3
+        }
         while IFS=$' \t' read -r unit state rest; do
             case "$unit" in
                 *swap*.service | *zram*.service)
@@ -409,12 +412,14 @@ swap_check_managers() {
                         ;;
                     esac
                     ;;
+                *.swap) units[$unit]=1 ;;
             esac
         done <<<"$output"
-        output="$(systemctl list-units --all --type=swap --plain --no-legend --no-pager)" || return 3
-        while IFS=$' \t' read -r unit rest; do [[ "$unit" == *.swap ]] && units[$unit]=1; done <<<"$output"
-        output="$(systemctl list-unit-files --type=swap --no-legend --no-pager)" || return 3
-        while IFS=$' \t' read -r unit rest; do [[ "$unit" == *.swap ]] && units[$unit]=1; done <<<"$output"
+        output="$(systemctl list-units --all --plain --no-legend --no-pager)" || {
+            vps_cmd_error '无法查询 systemd 单元状态'
+            return 3
+        }
+        while IFS=$' \t' read -r unit rest; do [[ "$unit" != *.swap ]] || units[$unit]=1; done <<<"$output"
         for unit in "${!units[@]}"; do
             props="$(systemctl show "$unit" -p What -p SourcePath -p FragmentPath -p DropInPaths -p LoadState)" || return 3
             what='' source='' fragment='' drops='' state=''
